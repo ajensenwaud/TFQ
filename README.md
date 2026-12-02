@@ -177,6 +177,8 @@ make test-tfq4-cuda CUDA_ARCH=sm_121
 
 ## Documentation & Tools
 
+- **[`FORMAT.md`](FORMAT.md)** & **[`check_spec.py`](check_spec.py)** — Self-contained, engine-agnostic **TFQ v5** (`PWV5` + `TFP5`) open wire specification with an embedded normative ISO C99 reference decoder, deterministic binary conformance fixtures in `spec/vectors/`, and `--plant-fault` negative verification.
+- **[`docs/V2_CALIBRATION_AND_ROCM.md`](docs/V2_CALIBRATION_AND_ROCM.md)** — TFQ V2 calibrated sequential per-expert Hessian-LDLQ-H, Stage-2 post-quantization `H_down` propagation, `--polish --polish-su`, exact 65,536-state Viterbi, cross-layer `--mode global-moe` knapsack allocation, and building/running on Apple Metal, NVIDIA CUDA, and AMD ROCm/MI300X (`rocBLAS`/`rocSOLVER` offload).
 - **[`docs/TFQ_TRELLIS.md`](docs/TFQ_TRELLIS.md)** — TFQ Weyl Golden-Angle 16-bit trellis specification, `FLAG_PER_ROWBLK_RATE` mixed widths, per-expert MoE Hessian LDLQ-H + `--polish-su`, frontier `Inkling-2-Small` / `Llama-3.1-8B` / `Qwen2.5-1.5B` receipts, Metal/CUDA speeds, and live TensorFold serving.
 - **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — Mathematical formulation of `2D FWHT-128`, `2D-AffineCoset/half4`, state-hash split-K resume, and Metal/CUDA execution.
 - **[`docs/FORMAT_SPEC.md`](docs/FORMAT_SPEC.md)** — Byte-level binary specification for canonical tables and shard formats.
