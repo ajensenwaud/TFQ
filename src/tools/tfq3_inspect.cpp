@@ -1,7 +1,8 @@
-// Zero-dependency TFQ3 / TFQ4 / TFQ5 binary shard validator and inspector.
+// Zero-dependency TFQ3 / TFQ4 / TFQ5 / TFQ6 binary shard validator and inspector.
 // Supports pw_v3_tables.bin ("PWV3"), pw_v4_e8p_tables.bin ("PWV4"),
 // pw_v5_tables.bin ("PWV5"), dense/non-MoE shards ("TFPN"), MoE shards ("TFPW"),
-// 2-bit E8P shards ("TFP4"), and 1.5..5.0 bpw Trellis shards ("TFP5").
+// 2-bit E8P shards ("TFP4"), 1.5..5.0 bpw Trellis shards ("TFP5"), and
+// zero-LUT pure-ALU 1.5..6.0 bpw Trellis shards ("TFP6").
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <vector>
 #include "../converters/tfq_xxh64.hpp"
 #include "../converters/tfq/tfq5_format.hpp"
+#include "../converters/tfq6/tfq6_format.hpp"
 
 static constexpr uint32_t MAGIC_PWV3 = 0x33565750u;
 static constexpr uint32_t MAGIC_PWV4 = 0x34565750u;
@@ -846,6 +848,272 @@ static bool inspect_tfp5(const std::string& path, bool verbose, std::unordered_s
     return true;
 }
 
+static bool inspect_tfp6(const std::string& path, bool verbose, std::unordered_set<std::string>* seen_names) {
+    uint64_t sz = file_size(path);
+    if (sz < sizeof(tfq6::Tfp6Header)) { fprintf(stderr, "FAIL %s: too small\n", path.c_str()); return false; }
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) { fprintf(stderr, "FAIL %s: cannot open\n", path.c_str()); return false; }
+    tfq6::Tfp6Header h{};
+    if (fread(&h, sizeof(h), 1, f) != 1) { fclose(f); fprintf(stderr, "FAIL %s: short read\n", path.c_str()); return false; }
+    if (h.magic != tfq6::MAGIC_TFP6 || h.version != tfq6::FORMAT_VER ||
+        (h.flags & ~tfq6::VALID_HDR_FLAGS_MASK) != 0u ||
+        (h.off_scales % ALIGN_16K) != 0 || (h.off_su_sv % ALIGN_16K) != 0 ||
+        (h.off_weights % ALIGN_16K) != 0 || (sz % ALIGN_16K) != 0) {
+        fclose(f);
+        fprintf(stderr, "FAIL %s: bad TFP6 header, flags, or 16 KiB alignment\n", path.c_str());
+        return false;
+    }
+    uint64_t meta_bytes = (uint64_t)h.num_tensors * sizeof(tfq6::Tfp6TensorMeta);
+    uint64_t sc_bytes = 0, w_bytes = 0;
+    if (!checked_bytes(h.total_scale_halfs, 2ULL, sc_bytes) ||
+        !checked_bytes(h.total_weight_words, 4ULL, w_bytes) ||
+        h.off_meta < sizeof(tfq6::Tfp6Header) ||
+        !check_range(h.off_meta, meta_bytes, h.off_scales) ||
+        !check_range(h.off_scales, sc_bytes, h.off_su_sv) ||
+        h.off_su_sv > h.off_weights ||
+        !check_range(h.off_weights, w_bytes, sz)) {
+        fclose(f);
+        fprintf(stderr, "FAIL %s: TFP6 section overlap or truncation\n", path.c_str());
+        return false;
+    }
+    const uint64_t susv_cap_halfs = (h.off_weights - h.off_su_sv) / 2ULL;
+
+    std::vector<tfq6::Tfp6TensorMeta> metas(h.num_tensors);
+    if (fseeko(f, static_cast<off_t>(h.off_meta), SEEK_SET) != 0 ||
+        (h.num_tensors > 0 && fread(metas.data(), sizeof(tfq6::Tfp6TensorMeta), h.num_tensors, f) != h.num_tensors)) {
+        fclose(f);
+        fprintf(stderr, "FAIL %s: short read on TFP6 metadata\n", path.c_str());
+        return false;
+    }
+
+    // Verify fp16 finiteness of scales
+    if (h.total_scale_halfs > 0ULL) {
+        std::vector<uint16_t> sc_buf((size_t)h.total_scale_halfs);
+        if (fseeko(f, static_cast<off_t>(h.off_scales), SEEK_SET) != 0 ||
+            fread(sc_buf.data(), sizeof(uint16_t), sc_buf.size(), f) != sc_buf.size()) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: short read on TFP6 scales\n", path.c_str());
+            return false;
+        }
+        for (size_t i = 0; i < sc_buf.size(); ++i) {
+            if (!f16_is_finite(sc_buf[i])) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: non-finite TFP6 scale[%zu] (0x%04x)\n", path.c_str(), i, sc_buf[i]);
+                return false;
+            }
+        }
+    }
+
+    std::unordered_set<std::string> local_seen;
+    uint64_t params_total = 0;
+    uint64_t rate_cnt[13] = {};
+    double rate_snr[13] = {};
+    uint64_t mixed_cnt = 0;
+    double mixed_snr = 0.0;
+    uint64_t max_susv_end_byte = h.off_su_sv;
+    bool any_a8 = ((h.flags & tfq6::FLAG_A8_HADAMARD) != 0u);
+
+    for (const auto& m : metas) {
+        if ((m.flags & ~tfq6::VALID_META_FLAGS_MASK) != 0u) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: unknown TFP6 tensor flags=0x%08x\n", path.c_str(), m.flags);
+            return false;
+        }
+        if ((m.flags & tfq6::FLAG_A8_HADAMARD) != 0u) any_a8 = true;
+        if ((m.flags & tfq6::FLAG_HAS_SU) != 0u) {
+            if (m.su_off == tfq6::NO_VEC || !check_range((uint64_t)m.su_off, m.C, susv_cap_halfs)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: out-of-bounds TFP6 su vector\n", path.c_str());
+                return false;
+            }
+            max_susv_end_byte = std::max<uint64_t>(max_susv_end_byte, h.off_su_sv + ((uint64_t)m.su_off + (uint64_t)m.C) * 2ULL);
+        }
+        if ((m.flags & tfq6::FLAG_HAS_SV) != 0u) {
+            if (m.sv_off == tfq6::NO_VEC || !check_range((uint64_t)m.sv_off, m.R, susv_cap_halfs)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: out-of-bounds TFP6 sv vector\n", path.c_str());
+                return false;
+            }
+            max_susv_end_byte = std::max<uint64_t>(max_susv_end_byte, h.off_su_sv + ((uint64_t)m.sv_off + (uint64_t)m.R) * 2ULL);
+        }
+    }
+
+    const uint64_t unique_susv_halfs = (max_susv_end_byte - h.off_su_sv) / 2ULL;
+    if (unique_susv_halfs > 0ULL) {
+        std::vector<uint16_t> susv_buf((size_t)unique_susv_halfs);
+        if (fseeko(f, static_cast<off_t>(h.off_su_sv), SEEK_SET) != 0 ||
+            fread(susv_buf.data(), sizeof(uint16_t), susv_buf.size(), f) != susv_buf.size()) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: short read on TFP6 su_sv\n", path.c_str());
+            return false;
+        }
+        for (size_t i = 0; i < susv_buf.size(); ++i) {
+            if (!f16_is_finite(susv_buf[i])) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: non-finite TFP6 su_sv[%zu] (0x%04x)\n", path.c_str(), i, susv_buf[i]);
+                return false;
+            }
+        }
+    }
+
+    for (const auto& m : metas) {
+        std::string tname;
+        if (!extract_tfp5_name(m.name, tname)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: empty or unterminated TFP6 tensor name\n", path.c_str());
+            return false;
+        }
+        if (!local_seen.insert(tname).second || (seen_names && !seen_names->insert(tname).second)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: duplicate TFP6 tensor name '%s'\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if (!std::isfinite(m.snr_db)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: non-finite SNR for TFP6 tensor %s\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if (m.R == 0 || m.C == 0 || (m.R % 128u) || (m.C % 128u) ||
+            !check_orig_dim(m.orig_R, m.R) || !check_orig_dim(m.orig_C, m.C)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: invalid TFP6 tensor dims %s [%u,%u]\n", path.c_str(), tname.c_str(), m.R, m.C);
+            return false;
+        }
+        const uint32_t nbr = m.R / 128u;
+        const uint32_t nbc = m.C / 128u;
+        const bool per_rowblk = (m.flags & tfq6::FLAG_PER_ROWBLK_RATE) != 0u;
+        double tensor_avg_bpw = m.rate_x2 * 0.5;
+        uint32_t rb_min_r2 = m.rate_x2, rb_max_r2 = m.rate_x2;
+        if (!per_rowblk) {
+            if (!tfq6::valid_rate_x2(m.rate_x2)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: invalid TFP6 rate_x2=%u on %s\n", path.c_str(), m.rate_x2, tname.c_str());
+                return false;
+            }
+            if (m.block_meta_off != 0ull) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: uniform TFP6 tensor %s has non-zero block_meta_off=%llu\n",
+                        path.c_str(), tname.c_str(), (unsigned long long)m.block_meta_off);
+                return false;
+            }
+            uint64_t exp_w = tfq6::tensor_u32_words(m.R, m.C, m.rate_x2);
+            if (m.word_count != exp_w) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: TFP6 word_count mismatch on %s (got %llu, expected %llu)\n",
+                        path.c_str(), tname.c_str(), (unsigned long long)m.word_count, (unsigned long long)exp_w);
+                return false;
+            }
+        } else {
+            if (m.rate_x2 != 0u) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: mixed-rowblk TFP6 tensor %s must have rate_x2==0 (got %u)\n",
+                        path.c_str(), tname.c_str(), m.rate_x2);
+                return false;
+            }
+            const uint64_t bm_bytes = tfq6::rowblk_meta_bytes(nbr);
+            if (m.block_meta_off == 0ull || (m.block_meta_off & 7ull) != 0ull ||
+                m.block_meta_off < max_susv_end_byte ||
+                !check_range(m.block_meta_off, bm_bytes, h.off_weights)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: invalid TFP6 block_meta_off=%llu on %s\n",
+                        path.c_str(), (unsigned long long)m.block_meta_off, tname.c_str());
+                return false;
+            }
+            std::vector<uint8_t> bm_buf((size_t)bm_bytes);
+            if (fseeko(f, static_cast<off_t>(m.block_meta_off), SEEK_SET) != 0 ||
+                fread(bm_buf.data(), 1, bm_buf.size(), f) != bm_buf.size()) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: short read on TFP6 block_meta for %s\n", path.c_str(), tname.c_str());
+                return false;
+            }
+            std::vector<uint8_t> rb_rates(nbr);
+            if (!tfq6::validate_rowblk_meta(bm_buf.data(), bm_buf.size(), nbr, nbc, m.word_count, rb_rates.data(), nullptr)) {
+                fclose(f);
+                fprintf(stderr, "FAIL %s: corrupt or invalid TFP6 rowblk_meta on %s\n", path.c_str(), tname.c_str());
+                return false;
+            }
+            uint64_t rsum = 0ull;
+            rb_min_r2 = 12u; rb_max_r2 = 3u;
+            for (uint32_t br = 0u; br < nbr; ++br) {
+                rsum += rb_rates[br];
+                rb_min_r2 = std::min<uint32_t>(rb_min_r2, rb_rates[br]);
+                rb_max_r2 = std::max<uint32_t>(rb_max_r2, rb_rates[br]);
+            }
+            tensor_avg_bpw = (double)rsum / (2.0 * (double)nbr);
+        }
+        uint64_t exp_sc = (uint64_t)nbr * (uint64_t)nbc;
+        if (!check_range(m.word_off, m.word_count, h.total_weight_words) ||
+            !check_range((uint64_t)m.sc_off, exp_sc, h.total_scale_halfs)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: out-of-bounds TFP6 tensor %s\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        uint64_t got_xxh = 0ULL;
+        uint64_t slice_off = 0ULL, slice_len = 0ULL;
+        if (!checked_bytes(m.word_off, 4ULL, slice_off) ||
+            !checked_bytes(m.word_count, 4ULL, slice_len) ||
+            !tfq_xxh64::hash_file_slice(f, h.off_weights + slice_off, slice_len, got_xxh)) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: short read during TFP6 XXH64 verification of %s\n", path.c_str(), tname.c_str());
+            return false;
+        }
+        if (got_xxh != m.weight_xxh64) {
+            fclose(f);
+            fprintf(stderr, "FAIL %s: TFP6 XXH64 mismatch on %s (got 0x%016llx, expected 0x%016llx)\n",
+                    path.c_str(), tname.c_str(), (unsigned long long)got_xxh, (unsigned long long)m.weight_xxh64);
+            return false;
+        }
+
+        params_total += (uint64_t)m.R * m.C;
+        if (per_rowblk) {
+            mixed_cnt++;
+            mixed_snr += m.snr_db;
+        } else if (m.rate_x2 <= 12u) {
+            rate_cnt[m.rate_x2]++;
+            rate_snr[m.rate_x2] += m.snr_db;
+        }
+        if (verbose) {
+            uint32_t orig_r = m.orig_R ? m.orig_R : m.R;
+            uint32_t orig_c = m.orig_C ? m.orig_C : m.C;
+            const char* eq_tag = ((m.flags & (tfq6::FLAG_HAS_SU | tfq6::FLAG_HAS_SV)) != 0u) ? "+su/sv" : "";
+            const char* a8_tag = ((m.flags & tfq6::FLAG_A8_HADAMARD) != 0u) ? "+A8" : "";
+            char rate_lbl[48];
+            if (per_rowblk) {
+                snprintf(rate_lbl, sizeof(rate_lbl), "mix[%.1f..%.1fb,avg=%.2fb]", rb_min_r2 * 0.5, rb_max_r2 * 0.5, tensor_avg_bpw);
+            } else {
+                snprintf(rate_lbl, sizeof(rate_lbl), "%.1fb", m.rate_x2 * 0.5);
+            }
+            if (orig_r != m.R || orig_c != m.C) {
+                printf("  %-52s [%6u, %5u] (pad %ux%u) %s%s%s SNR=%5.2f dB xxh=0x%016llx\n",
+                       tname.c_str(), orig_r, orig_c, m.R, m.C, rate_lbl, eq_tag, a8_tag, m.snr_db,
+                       (unsigned long long)m.weight_xxh64);
+            } else {
+                printf("  %-52s [%6u, %5u] %s%s%s SNR=%5.2f dB xxh=0x%016llx\n",
+                       tname.c_str(), m.R, m.C, rate_lbl, eq_tag, a8_tag, m.snr_db,
+                       (unsigned long long)m.weight_xxh64);
+            }
+        }
+    }
+    fclose(f);
+
+    double bpw = params_total
+        ? (double)(h.total_weight_words * 32ULL + h.total_scale_halfs * 16ULL + unique_susv_halfs * 16ULL) / (double)params_total
+        : 0.0;
+    printf("OK   %-42s TFP6 v%u | %3u tensors | %6.3f GiB | %.3f bpw |",
+           path.c_str(), h.version, h.num_tensors, (double)sz / (double)(1ULL << 30), bpw);
+    for (uint32_t r2 = 3u; r2 <= 12u; ++r2) {
+        if (rate_cnt[r2]) {
+            printf(" %.1fb:%llu(%.2fdB)", r2 * 0.5, (unsigned long long)rate_cnt[r2], rate_snr[r2] / rate_cnt[r2]);
+        }
+    }
+    if (mixed_cnt) {
+        printf(" mix:%llu(%.2fdB)", (unsigned long long)mixed_cnt, mixed_snr / mixed_cnt);
+    }
+    if (any_a8) printf(" [A8]");
+    printf(" [XXH64 verified]\n");
+    return true;
+}
+
 static bool inspect_file(const std::string& path, bool verbose, std::unordered_set<std::string>* seen_names) {
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) { fprintf(stderr, "FAIL %s: cannot open\n", path.c_str()); return false; }
@@ -860,6 +1128,7 @@ static bool inspect_file(const std::string& path, bool verbose, std::unordered_s
     if (magic == MAGIC_TFPW) return inspect_tfpw(path);
     if (magic == MAGIC_TFP4) return inspect_tfp4(path, verbose, seen_names);
     if (magic == tfq5::MAGIC_TFP5) return inspect_tfp5(path, verbose, seen_names);
+    if (magic == tfq6::MAGIC_TFP6) return inspect_tfp6(path, verbose, seen_names);
     fprintf(stderr, "FAIL %s: unknown magic 0x%08x\n", path.c_str(), magic);
     return false;
 }
@@ -874,7 +1143,7 @@ int main(int argc, char** argv) {
         else targets.push_back(a);
     }
     if (targets.empty()) {
-        fprintf(stderr, "Usage: %s [-v|--verbose] <shard.tffpw | shard.tffp4 | shard.tffp5 | pw_v*_tables.bin | checkpoint_dir> [...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-v|--verbose] <shard.tffpw | shard.tffp4 | shard.tffp5 | shard.tffp6 | pw_v*_tables.bin | checkpoint_dir> [...]\n", argv[0]);
         return 1;
     }
     bool all_ok = true;
@@ -888,14 +1157,15 @@ int main(int argc, char** argv) {
                 if (nm == "pw_v3_tables.bin" || nm == "pw_v4_e8p_tables.bin" || nm == "pw_v5_tables.bin" ||
                     (nm.size() > 6 && (nm.substr(nm.size() - 6) == ".tffpw" ||
                                        nm.substr(nm.size() - 6) == ".tffp4" ||
-                                       nm.substr(nm.size() - 6) == ".tffp5"))) {
+                                       nm.substr(nm.size() - 6) == ".tffp5" ||
+                                       nm.substr(nm.size() - 6) == ".tffp6"))) {
                     files.push_back(t + "/" + nm);
                 }
             }
             closedir(d);
             std::sort(files.begin(), files.end());
             if (files.empty()) {
-                fprintf(stderr, "FAIL %s: no TFQ3/TFQ4/TFQ5 table or shard files found\n", t.c_str());
+                fprintf(stderr, "FAIL %s: no TFQ3/TFQ4/TFQ5/TFQ6 table or shard files found\n", t.c_str());
                 return 1;
             }
             std::unordered_set<std::string> dir_seen;
@@ -903,7 +1173,8 @@ int main(int argc, char** argv) {
                 size_t sl = fp.find_last_of('/');
                 std::string base = (sl == std::string::npos) ? fp : fp.substr(sl + 1);
                 bool is_moe_layer_shard = (base.rfind("moe_L", 0) == 0 && base.size() > 6 &&
-                                           base.substr(base.size() - 6) == ".tffp5");
+                                           (base.substr(base.size() - 6) == ".tffp5" ||
+                                            base.substr(base.size() - 6) == ".tffp6"));
                 all_ok &= inspect_file(fp, verbose, is_moe_layer_shard ? nullptr : &dir_seen);
             }
         } else {

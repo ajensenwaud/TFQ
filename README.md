@@ -4,9 +4,9 @@
 
 # TFQ — TensorFold Native Quantization
 
-**Cross-Platform: Apple Silicon (Metal) & NVIDIA GPUs (CUDA `sm_80+`) · Multi-GPU/Node TP · Single-Repo HTTP Range Pull · PyTorch / Hugging Face / vLLM & TensorFold**
+**Cross-Platform: Apple Silicon (Metal / Metal 4) · NVIDIA GPUs (CUDA `sm_80+`) · AMD ROCm / HIP · Multi-GPU/Node TP · Single-Repo HTTP Range Pull · PyTorch / Hugging Face / vLLM & TensorFold**
 
-**TFQ** (powered by TensorFold's Weyl Golden-Angle 16-bit Gaussian trellis engine, with legacy `TFQ3` / `TFQ4` checkpoints supported transparently) gives every model clean quality tiers and automatic hardware-memory fitting — **without bit-width guesswork**:
+**TFQ** (TensorFold's zero-LUT pure-ALU native-`int8` Gaussian trellis engine (`TFP6`), alongside full `TFP5` LUT trellis and legacy `TFQ3` / `TFQ4` compatibility) gives every model clean quality tiers and automatic hardware-memory fitting — **without bit-width guesswork**:
 
 | Tier | Alias / Grade | Positioning | Typical Density |
 |---|---|---|---|
@@ -17,7 +17,14 @@
 | **TFQ Micro** | `micro` · `20` · `tfq-20` | Maximum compression | `2.0` |
 | **Auto-Fit RAM** | `512g` · `256g` · `128g` · `24g` | Pulls ONLY the exact HTTP Range bytes that fit your machine (`--node R/N` for TP) | adaptive |
 
-- **Frontier Quality Across Dense & 618B MoE Models (`[MEASURED]`):**
+- **Zero-LUT Pure-ALU Native-`int8` Trellis Engine (`TFP6`, `1.5–6.0 bpw` in `0.5` steps, `[MEASURED]`):**
+  - **Zero external table file & zero LUT bank conflicts:** Decodes 4 exact zero-centered signed `int8` weights (`[-125, +125]`) per `uint32` via decorrelated Irwin-Hall `IH-4` ALU math (`L = 18` open-start trellis + planar SWAR fine bits `f = 0..4`), directly driving normative **`A8` INT8 Tensor Cores** (`--a8`, `A8/A16 cos = 0.999984`) and **`A16`** with zero clamping and zero `X_sum` bias correction.
+  - **10 half-bit rates (`1.5..6.0 bpw`) + shared `su` groups (`--share-su-groups`) + 3 interchangeable encoders (`turbo` `OP64`, `fast` `OP128`, `exact` `262K`):** Verified **5/5 exact SHA-256 bit-identity** between Apple Silicon Metal and AMD ROCm/HIP (`gfx942`), plus **`11/11` `--plant-fault`** conformance (`max_diff = 0.00e+00` C99 == Python == GPU).
+  - **Live GPU Speed (`[MEASURED]`):** Up to **`36.85 TFLOPS`** prefill & **`299 GB/s`** batched `M=4` MTP on Apple M5 Max (Metal 4 NAX `int8`, `3.0×–3.1×` faster than `TFP5`), up to **`106.6 TFLOPS`** dense `A8` `mma.sync.s8` prefill in **`18.50 KiB` SMEM** (`0` spills across all 50 CUDA kernels) & **`1.56×–1.85×`** faster solo `__dp4a` decode on NVIDIA GB10 (`sm_121`), and **`1.87×` faster GPU dequant** (`84.7s -> 45.4s`) on AMD MI300X (`gfx942`).
+  - **Bit-Exact `TFP5` Converter Speedups (already on `main`, `37/37` SHA-256 identical):** Up to **`4.18×` faster** at `1.5 bpw`, **`2.76×`** at `2.0 bpw`, **`2.61×`** at `2.5 bpw`, and **`2.04×`** on mixed-rowblk Hessian+polish via bit-packed backpointers, compile-time `<KE, KO>` unrolling, `72 KiB` CUDA SMEM `s_cost`, and parallel backward packing.
+- **Frontier Quality Across Dense & 1.1T MoE Models (`[MEASURED]`):**
+  - **Frontier 1.1T MoE (`Amazon-FMR/Ergo`, `TensorFold/Ergo-TFQ-Balanced` at `3.0 bpw`, `426.4 GiB` vs `2.2 TB` BF16):** Exact `262,144`-vocab FP64 held-out KL = **`0.030438`**, **Top-1 `95.891%`** (beating official `583.1 GiB` MXFP4 `95.868%` at `156.7 GiB` smaller size!), Top-5 **`99.881%`**, Code KL `0.008076`, Math KL `0.021595`, Chat KL `0.029807`.
+  - **Frontier 300B Multimodal MoE (`GLM-5.3-Flash`, `TensorFold/GLM-5.3-Flash-TFQ-Ultra` at `4.5 bpw` routed + `5.0/6.0 bpw` shared, `182.4 GiB` vs `598.5 GiB` BF16):** Exact `154,880`-vocab FP64 held-out KL = **`0.063577`**, PPL `2.949 → 2.968` (`+0.63%`; Code `+0.10%`, Math `+0.12%`), Top-1 **`93.93%`**, Top-5 **`99.55%`**; zero-LUT `TFP6` `L03` reaches **`37.47 dB`** (`+0.36 dB` over `TFP5` `37.11 dB`).
   - **Frontier 618B / 384-Expert MoE (`Inkling-2-Small`, **TFQ Compact** at `2.543 bpw`, `190 GiB` total packaged checkpoint):** Sequential 48-layer per-expert Hessian LDLQ-H + `--polish --polish-su` cuts exact `200,058`-vocab `fp64` model-text KL **`5.72×`** (`0.024670 -> 0.004314`, `-82.5%` vs data-free TFQ Compact), reaches **`97.99%` top-1 agreement** (`+3.06 pp`), and achieves **`2 / 0` stop flips** (`0` confident stop flips; code KL **`0.003269` / `8.95×`**, math KL **`0.001402` / `10.63×`**) over 100 disjoint held-out sequences (`97,815` tokens).
   - **Frontier 8B (`Meta-Llama-3.1-8B-Instruct`, all 224 linears):** **TFQ Compact (`2.5` mixed)** cuts exact `128k`-vocab KL **`-17.02%`**, ΔPPL **`-8.54%`**, Top-1 **`+0.98 pp`** vs EXLR8 `{2, 3}` (plus `-4.27%` KL / `-3.19%` ΔPPL at `Micro` and `-8.19%` KL at `3.0`).
   - **`Qwen2.5-1.5B` (all 196 linears):** **TFQ Compact (`2.5` mixed)** cuts ΔPPL **`-26.98%`** & KL **`-18.42%`** vs EXLR8 `{2, 3}` (and even *uniform* `TFQ-25` beats EXLR8 `{2, 3, 4}` mixed); **TFQ Pro (`4.0`)** cuts ΔPPL **`-39.1%`** & KL **`-10.2%`** vs EXLR8 (`100%` win rate across all 34 head-to-head runs).
@@ -152,7 +159,7 @@ Controlled comparison on **`Qwen/Qwen2.5-1.5B`** (all **196** transformer linear
 
 - **Apple Silicon (macOS, M1–M5 — Metal):** Xcode Command Line Tools (`clang++`, `xcrun metal`, `xcrun metallib`). `[MEASURED]`
 - **NVIDIA GPUs (Linux, `sm_80+` — CUDA):** CUDA Toolkit (`nvcc` 12+/13+) and `g++`. `[MEASURED]`
-- **AMD ROCm / HIP (`src/kernels/hip/tfq3_hip.h`):** `[SOURCE-ONLY / NOT HARDWARE-VERIFIED]` — portable wave32/wave64 kernels written and syntax-checked only; no AMD GPU hardware verification has been run yet.
+- **AMD ROCm / HIP (`gfx942` / CDNA3):** `[MEASURED]` — production HIP converters (`tfq6-convert-hip`, `tfq6-moe-convert-hip`, `tfq5-moe-convert-hip`, `libtfq6_dequant_hip.so` with `rocBLAS`/`rocSOLVER` GPU Cholesky) hardware-verified on MI300X with exact Metal == HIP SHA-256 bit-identity (`tfq3_hip.h` legacy kernels remain source-only).
 
 ```bash
 git clone https://github.com/ashhart/TFQ.git
@@ -177,7 +184,8 @@ make test-tfq4-cuda CUDA_ARCH=sm_121
 
 ## Documentation & Tools
 
-- **[`FORMAT.md`](FORMAT.md)** & **[`check_spec.py`](check_spec.py)** — Self-contained, engine-agnostic **TFQ v5** (`PWV5` + `TFP5`) open wire specification with an embedded normative ISO C99 reference decoder, deterministic binary conformance fixtures in `spec/vectors/`, and `--plant-fault` negative verification.
+- **[`FORMAT_TFP6.md`](FORMAT_TFP6.md)** & **[`check_spec_tfp6.py`](check_spec_tfp6.py)** — Self-contained, engine-agnostic **TFQ** (`TFP6`) zero-LUT pure-ALU native-`int8` open wire specification (`1.5–6.0 bpw`, normative `A8` & `A16`, shared `su` groups, zero external table) with an embedded ISO C99 reference decoder, deterministic conformance fixtures in `spec/tfp6_vectors/`, and `11/11` `--plant-fault` negative verification.
+- **[`FORMAT.md`](FORMAT.md)** & **[`check_spec.py`](check_spec.py)** — Self-contained **TFQ** (`PWV5` + `TFP5`) LUT-trellis wire specification with embedded ISO C99 reference decoder, conformance fixtures in `spec/vectors/`, and `--plant-fault` negative verification.
 - **[`docs/V2_CALIBRATION_AND_ROCM.md`](docs/V2_CALIBRATION_AND_ROCM.md)** — TFQ V2 calibrated sequential per-expert Hessian-LDLQ-H, Stage-2 post-quantization `H_down` propagation, `--polish --polish-su`, exact 65,536-state Viterbi, cross-layer `--mode global-moe` knapsack allocation, and building/running on Apple Metal, NVIDIA CUDA, and AMD ROCm/MI300X (`rocBLAS`/`rocSOLVER` offload).
 - **[`docs/TFQ_TRELLIS.md`](docs/TFQ_TRELLIS.md)** — TFQ Weyl Golden-Angle 16-bit trellis specification, `FLAG_PER_ROWBLK_RATE` mixed widths, per-expert MoE Hessian LDLQ-H + `--polish-su`, frontier `Inkling-2-Small` / `Llama-3.1-8B` / `Qwen2.5-1.5B` receipts, Metal/CUDA speeds, and live TensorFold serving.
 - **[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md)** — Mathematical formulation of `2D FWHT-128`, `2D-AffineCoset/half4`, state-hash split-K resume, and Metal/CUDA execution.
