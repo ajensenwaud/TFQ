@@ -128,6 +128,17 @@ static inline float rate_mse_factor(uint32_t rate_x2) {
     return (rate_x2 <= 10u) ? kMse[rate_x2] : 0.01f;
 }
 
+// Bit-packed exact-Viterbi backpointer row stride in bytes per step (255 steps/tile):
+//   kn=1: 1 bit/edge (32768/8 = 4096 B), kn=2: 2 bits/edge (16384/4 = 4096 B),
+//   kn=3: 4 bits/edge (8192/2 = 4096 B), kn=4: 4 bits/edge (4096/2 = 2048 B),
+//   kn=5: 8 bits/edge (2048/1 = 2048 B).
+// Uniform per-rate row stride = max(row_bytes(ke), row_bytes(ko)):
+//   1.5..3.5 bpw (ke <= 3) -> 4096 B/step (1.044 MB/tile; 2x-8x smaller than unpacked!)
+//   4.0..5.0 bpw (ke >= 4) -> 2048 B/step (0.522 MB/tile; 1x-2x smaller than unpacked!)
+static inline constexpr uint32_t viterbi_bp_row_bytes(uint32_t rate_x2) {
+    return ((rate_x2 >> 1) >= 4u) ? 2048u : 4096u;
+}
+
 static inline double knapsack_distortion_curve(uint32_t rate_x2) {
     return 0.140 * std::pow(2.0, -static_cast<double>(static_cast<int>(rate_x2) - 3));
 }

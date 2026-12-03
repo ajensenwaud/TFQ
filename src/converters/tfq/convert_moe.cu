@@ -331,14 +331,8 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     const uint32_t min_ke = tfq5::rate_k_even(alloc_min_r2);
-#ifdef TFQ5_HIP_BACKEND
-    const bool can_dyn64k = (!is_fast && prop.sharedMemPerBlock >= 65536);
-#else
-    const bool can_dyn64k = (!is_fast && prop.sharedMemPerBlockOptin >= 65536);
-    if (can_dyn64k) {
-        CUDA_CHECK(cudaFuncSetAttribute(tfq5_viterbi_exact_dyn_k, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
-    }
-#endif
+    Tfq5GpuSmemCaps smem_caps{};
+    CUDA_CHECK(tfq5_init_viterbi_caps(prop, is_fast, smem_caps));
 
     fs::create_directories(out_dir);
     tfq5::PwV5Tables pwv5{};
@@ -352,9 +346,10 @@ int main(int argc, char** argv) {
 
     const size_t MAX_BLK   = max_elems / 16384ull;
     const size_t MAX_TILES = MAX_BLK * 64ull;
-    const uint32_t max_bp_stride = 65536u >> min_ke;
+    const uint32_t max_cost_stride = 65536u >> min_ke;
+    const uint32_t max_bp_row_bytes = viterbi_bp_row_bytes(alloc_min_r2);
     const uint32_t max_tw = tfq5::tile_u32_words(alloc_max_r2);
-    const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_stride);
+    const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_row_bytes);
 
     size_t bp_cap_limit = 512ull << 20;
     {
@@ -378,7 +373,7 @@ int main(int argc, char** argv) {
         ? std::min<size_t>(MAX_TILES, (size_t)(2u * (max_pad_R / 16u)))
         : MAX_TILES;
     const uint32_t vit_batch = (uint32_t)std::max<size_t>(1ull, std::min<size_t>(max_vit_tiles, bp_cap_per_worker / max_per_tile_bp));
-    const bool need_cost_scratch = (!is_fast && (min_ke < 2u || (min_ke == 2u && !can_dyn64k)));
+    const bool need_cost_scratch = tfq5_need_cost_scratch(smem_caps, is_fast, alloc_min_r2);
     const size_t max_hw_tiles = std::max<size_t>(vit_batch, (size_t)(2u * (max_pad_R / 16u)));
 
     std::vector<WorkerScratch> workers((size_t)num_threads);
@@ -401,7 +396,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc((void**)&ws.d_red_c, (size_t)vit_batch * 32ull * 4ull));
         CUDA_CHECK(cudaMalloc((void**)&ws.d_red_s, (size_t)vit_batch * 32ull * 4ull));
         if (need_cost_scratch) {
-            CUDA_CHECK(cudaMalloc((void**)&ws.d_cost, (size_t)vit_batch * 2ull * max_bp_stride * 2ull));
+            CUDA_CHECK(cudaMalloc((void**)&ws.d_cost, (size_t)vit_batch * 2ull * max_cost_stride * 2ull));
         }
     }
 
@@ -410,7 +405,6 @@ int main(int argc, char** argv) {
                                  bool use_hw, bool write_q) {
         const uint32_t ke = tfq5::rate_k_even(r2_cur);
         const uint32_t ko = tfq5::rate_k_odd(r2_cur);
-        const uint32_t bp_stride = 65536u >> ke;
         const float* tptr = ws.d_tiles + (size_t)tile_off_elems;
         const float* hptr = ws.d_hw + (size_t)hw_off_elems;
         const float* dptr = ws.d_drift + (size_t)drift_off;
@@ -421,25 +415,11 @@ int main(int argc, char** argv) {
                 tptr, hptr, d_lut, reinterpret_cast<uint16_t*>(ws.d_bp), ws.d_wout, ws.d_qout, ws.d_stats,
                 n_tiles, ke, ko, r2_cur, uhw, wq
             );
-        } else if (ke >= 4u) {
-            tfq5_viterbi_exact_smem_k<4096u><<<n_tiles, 512, 0, ws.stream>>>(
-                tptr, hptr, dptr, d_lut, ws.d_bp, ws.d_wout, ws.d_qout, ws.d_stats, ws.d_red_c, ws.d_red_s,
-                n_tiles, ke, ko, r2_cur, uhw, wq, bp_stride
-            );
-        } else if (ke == 3u) {
-            tfq5_viterbi_exact_smem_k<8192u><<<n_tiles, 1024, 0, ws.stream>>>(
-                tptr, hptr, dptr, d_lut, ws.d_bp, ws.d_wout, ws.d_qout, ws.d_stats, ws.d_red_c, ws.d_red_s,
-                n_tiles, ke, ko, r2_cur, uhw, wq, bp_stride
-            );
-        } else if (ke == 2u && can_dyn64k) {
-            tfq5_viterbi_exact_dyn_k<<<n_tiles, 1024, 65536, ws.stream>>>(
-                tptr, hptr, dptr, d_lut, ws.d_bp, ws.d_wout, ws.d_qout, ws.d_stats, ws.d_red_c, ws.d_red_s,
-                n_tiles, ke, ko, r2_cur, uhw, wq, bp_stride
-            );
         } else {
-            tfq5_viterbi_exact_dev_k<<<n_tiles, 1024, 0, ws.stream>>>(
+            tfq5_launch_viterbi_exact(
+                smem_caps, r2_cur, n_tiles, ws.stream,
                 tptr, hptr, dptr, d_lut, ws.d_bp, ws.d_wout, ws.d_qout, ws.d_stats, ws.d_red_c, ws.d_red_s, ws.d_cost,
-                n_tiles, ke, ko, r2_cur, uhw, wq, bp_stride
+                uhw, wq
             );
         }
         CUDA_CHECK(cudaGetLastError());

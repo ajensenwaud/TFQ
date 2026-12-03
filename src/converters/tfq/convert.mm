@@ -280,9 +280,14 @@ int main(int argc, char** argv) {
         id<MTLComputePipelineState> p_fsc      = mk("tfq5_finalize_scales");
         id<MTLComputePipelineState> p_extract  = mk("tfq5_extract_tiles");
         id<MTLComputePipelineState> p_vit_fast = is_fast ? mk("tfq5_viterbi_beam1024") : nil;
-        id<MTLComputePipelineState> p_vit_tg4k = (!is_fast && tfq5::rate_k_even(max_r2_used) >= 4u) ? mk("tfq5_viterbi_exact_tg4k") : nil;
-        id<MTLComputePipelineState> p_vit_tg8k = (!is_fast && tfq5::rate_k_even(min_r2_used) <= 3u && tfq5::rate_k_even(max_r2_used) >= 3u) ? mk("tfq5_viterbi_exact_tg8k") : nil;
-        id<MTLComputePipelineState> p_vit_dev  = (!is_fast && tfq5::rate_k_even(min_r2_used) < 3u) ? mk("tfq5_viterbi_exact_dev") : nil;
+        id<MTLComputePipelineState> p_vit_exact[11] = {};
+        if (!is_fast) {
+            for (uint32_t r2 = min_r2_used; r2 <= max_r2_used; ++r2) {
+                char kname[64];
+                snprintf(kname, sizeof(kname), "tfq5_viterbi_exact_r%u", r2);
+                p_vit_exact[r2] = mk(kname);
+            }
+        }
         id<MTLCommandQueue> q = [dev newCommandQueue];
 
         fs::create_directories(opt.out_dir);
@@ -294,6 +299,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         id<MTLBuffer> b_lut = [dev newBufferWithBytes:pwv5.lut_fp16 length:sizeof(pwv5.lut_fp16) options:MTLResourceStorageModeShared];
+        float lut_f32[2048];
+        for (uint32_t i = 0u; i < 2048u; ++i) lut_f32[i] = tfq5::f16_bits_to_f32(pwv5.lut_fp16[i]);
+        id<MTLBuffer> b_lut_f32 = [dev newBufferWithBytes:lut_f32 length:sizeof(lut_f32) options:MTLResourceStorageModeShared];
 
         uint32_t max_pad_C = 128u, max_pad_R = 128u;
         for (const auto& j : plan.jobs) {
@@ -306,9 +314,10 @@ int main(int argc, char** argv) {
         const size_t MAX_TILES = MAX_BLK * 64ull;
 
         const uint32_t min_ke = tfq5::rate_k_even(min_r2_used);
-        const uint32_t max_bp_stride = 65536u >> min_ke;
+        const uint32_t max_cost_stride = 65536u >> min_ke;
+        const uint32_t max_bp_row_bytes = viterbi_bp_row_bytes(min_r2_used);
         const uint32_t max_tw = tfq5::tile_u32_words(max_r2_used);
-        const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_stride);
+        const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_row_bytes);
         const size_t bp_cap = std::min<size_t>(512ull << 20, MAX_TILES * max_per_tile_bp);
         uint32_t vit_batch = (uint32_t)std::max<size_t>(1ull, std::min<size_t>(MAX_TILES, bp_cap / max_per_tile_bp));
         const bool need_cost_scratch = (!is_fast && min_ke < 3u);
@@ -326,20 +335,22 @@ int main(int argc, char** argv) {
         id<MTLBuffer> b_wout  = [dev newBufferWithLength:(size_t)vit_batch * max_tw * 4ull options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_qout  = [dev newBufferWithLength:(size_t)vit_batch * 256ull * 4ull options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_stats = [dev newBufferWithLength:(size_t)vit_batch * 3ull * 4ull options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_red_c = [dev newBufferWithLength:(size_t)vit_batch * 8ull * 4ull options:MTLResourceStorageModePrivate];
-        id<MTLBuffer> b_red_s = [dev newBufferWithLength:(size_t)vit_batch * 8ull * 4ull options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_red_c = [dev newBufferWithLength:(size_t)vit_batch * 32ull * 4ull options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b_red_s = [dev newBufferWithLength:(size_t)vit_batch * 32ull * 4ull options:MTLResourceStorageModePrivate];
         id<MTLBuffer> b_cost  = need_cost_scratch
-            ? [dev newBufferWithLength:(size_t)vit_batch * 2ull * max_bp_stride * 2ull options:MTLResourceStorageModePrivate]
+            ? [dev newBufferWithLength:(size_t)vit_batch * (size_t)max_cost_stride * 2ull options:MTLResourceStorageModePrivate]
             : nil;
 
         auto run_viterbi_batch = [&](uint32_t r2_cur, uint32_t n_tiles, uint32_t tile_off_elems, uint32_t hw_off_elems, uint32_t drift_off, bool use_hw, bool write_q) {
             const uint32_t ke = tfq5::rate_k_even(r2_cur);
             const uint32_t ko = tfq5::rate_k_odd(r2_cur);
-            const uint32_t bp_stride = 65536u >> ke;
-            id<MTLComputePipelineState> pso = is_fast
-                ? p_vit_fast
-                : ((ke >= 4u) ? p_vit_tg4k : ((ke == 3u) ? p_vit_tg8k : p_vit_dev));
-            Tfq5VitParams vp{n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride, 0u};
+            const uint32_t bp_row_bytes = viterbi_bp_row_bytes(r2_cur);
+            id<MTLComputePipelineState> pso = is_fast ? p_vit_fast : p_vit_exact[r2_cur];
+            uint32_t tpg = 256u;
+            if (tpg > (uint32_t)[pso maxTotalThreadsPerThreadgroup]) {
+                tpg = (uint32_t)[pso maxTotalThreadsPerThreadgroup] & ~31u;
+            }
+            Tfq5VitParams vp{n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_row_bytes, 0u};
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -347,7 +358,7 @@ int main(int argc, char** argv) {
                 [enc setBuffer:b_tiles offset:(size_t)tile_off_elems * 4ull atIndex:0];
                 [enc setBuffer:b_hw    offset:(size_t)hw_off_elems * 4ull atIndex:1];
                 [enc setBuffer:b_drift offset:(size_t)drift_off * 4ull atIndex:2];
-                [enc setBuffer:b_lut   offset:0 atIndex:3];
+                [enc setBuffer:(is_fast ? b_lut : b_lut_f32) offset:0 atIndex:3];
                 [enc setBuffer:b_bp    offset:0 atIndex:4];
                 [enc setBuffer:b_wout  offset:0 atIndex:5];
                 [enc setBuffer:b_qout  offset:0 atIndex:6];
@@ -358,7 +369,7 @@ int main(int argc, char** argv) {
                     [enc setBuffer:b_red_s offset:0 atIndex:10];
                     if (ke < 3u) [enc setBuffer:b_cost offset:0 atIndex:11];
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];

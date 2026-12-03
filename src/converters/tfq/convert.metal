@@ -5,6 +5,10 @@
 // Compiled with -fno-fast-math -fmetal-math-mode=safe
 // -fmetal-math-fp32-functions=precise -ffp-contract=off for 100% SHA-256
 // cross-platform bit-identity with src/converters/tfq/convert.cu.
+//
+// Bit-exact Viterbi optimizations (bit-packed backpointers, compile-time <KE,KO>
+// specialization + branchless select, TG s_cost, and parallel backward decode/pack)
+// inspired by MiaAI-Lab/exl3-fast-quant (MIT).
 // ============================================================================
 #include <metal_stdlib>
 using namespace metal;
@@ -192,6 +196,10 @@ static inline float cb_tfq5(uint s, constant half* lut2048) {
     return float(lut2048[(s * 0x61C88647u) >> 21]);
 }
 
+static inline float cb_tfq5_f32(uint s, constant float* lut2048_f32) {
+    return lut2048_f32[(s * 0x61C88647u) >> 21];
+}
+
 static inline uint dev_reduce_argmin(float v, uint s, device float* dc, device uint* ds, uint sg, uint lane, uint n_sg) {
     float mv = simd_min(v);
     uint ms = simd_min((v == mv) ? s : 0xFFFFFFFFu);
@@ -199,17 +207,6 @@ static inline uint dev_reduce_argmin(float v, uint s, device float* dc, device u
     threadgroup_barrier(mem_flags::mem_device);
     float gv = (lane < n_sg) ? dc[lane] : 1e38f;
     uint gs = (lane < n_sg) ? ds[lane] : 0xFFFFFFFFu;
-    float gmv = simd_min(gv);
-    return simd_min((gv == gmv) ? gs : 0xFFFFFFFFu);
-}
-
-static inline uint tg_reduce_argmin(float v, uint s, threadgroup float* sc, threadgroup uint* ss, uint sg, uint lane, uint n_sg) {
-    float mv = simd_min(v);
-    uint ms = simd_min((v == mv) ? s : 0xFFFFFFFFu);
-    if (lane == 0) { sc[sg] = mv; ss[sg] = ms; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float gv = (lane < n_sg) ? sc[lane] : 1e38f;
-    uint gs = (lane < n_sg) ? ss[lane] : 0xFFFFFFFFu;
     float gmv = simd_min(gv);
     return simd_min((gv == gmv) ? gs : 0xFFFFFFFFu);
 }
@@ -261,13 +258,601 @@ static inline void finalize_tile_pack(
     stats_out[ulong(tgid) * 3ul + 2ul] = s_qq;
 }
 
-// 1) Exact 65,536-state Viterbi (TG-resident 16 KiB: rate_x2 >= 8 -> 4.0, 4.5, 5.0 bpw)
-//    4-way rn-unrolled src reuse + branchless + coalesced half4/uchar4 + dynamic 256..1024 threads.
-kernel void tfq5_viterbi_exact_tg4k(
+static inline void tfq5_store_half4(threadgroup half* dst, half4 v) {
+    *(threadgroup half4*)dst = v;
+}
+static inline void tfq5_store_half4(device half* dst, half4 v) {
+    *(device half4*)dst = v;
+}
+static inline void tfq5_barrier_for(threadgroup half*) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+static inline void tfq5_barrier_for(device half*) {
+    threadgroup_barrier(mem_flags::mem_device);
+}
+
+static inline half tfq5_quant_half(float b, float drift, half INF_H) {
+    return (b < 1e30f) ? half(min(max(b - drift, -60000.0f), 60000.0f)) : INF_H;
+}
+
+template <uint KN>
+static inline uint tfq5_unpack_bp(const device uchar* bp_row, uint r_prev) {
+    if (KN == 1u) {
+        return (uint(bp_row[r_prev >> 3u]) >> (r_prev & 7u)) & 1u;
+    } else if (KN == 2u) {
+        return (uint(bp_row[r_prev >> 2u]) >> ((r_prev & 3u) << 1u)) & 3u;
+    } else if (KN <= 4u) {
+        return (uint(bp_row[r_prev >> 1u]) >> ((r_prev & 1u) << 2u)) & 15u;
+    } else {
+        return uint(bp_row[r_prev]);
+    }
+}
+
+template <uint KP, uint KN, bool USE_SCOST, bool USE_HW, typename SrcPtr, typename DstPtr>
+static inline void tfq5_viterbi_step(
+    SrcPtr src,
+    DstPtr dst,
+    const threadgroup float* s_cost,
+    constant float* lut2048_f32,
+    device uchar* bpp,
+    float xp,
+    float wp,
+    float drift,
+    uint tid,
+    uint nthreads
+) {
+    constexpr uint K_MUL1 = 0x61C88647u;
+    constexpr uint K_MUL2 = 0xC3910C8Eu;
+    constexpr uint K_MUL3 = 0x255992D5u;
+    constexpr uint K_MUL4 = 0x8722191Cu;
+    constexpr uint K_MUL5 = 0xE8EA9F63u;
+    constexpr uint K_MUL6 = 0x4AB325AAu;
+    constexpr uint K_MUL7 = 0xAC7BABF1u;
+    constexpr uint RN = 65536u >> KN;
+    constexpr uint MN = 1u << KN;
+    constexpr uint SH = 16u - KN;
+    constexpr uint H_STEP_U = K_MUL1 << SH;
+    const half INF_H = as_type<half>(ushort(0x7C00u));
+
+    if (KP >= 3u && KN >= 2u) {
+        // 8-way rn-unrolled src reuse (1 src load -> 8 transitions) + additive Weyl hash + unroll_count(2)
+        // to avoid register spill while hiding latency.
+        constexpr uint RN8 = RN >> 3u;
+        constexpr uint U_SH = SH - KP;
+        for (uint k = tid; k < RN8; k += nthreads) {
+            const uint rn0 = k << 3u;
+            const uint r_hi = rn0 >> KP;
+            uint hb = rn0 * K_MUL1;
+            float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
+            float b4 = 1e38f, b5 = 1e38f, b6 = 1e38f, b7 = 1e38f;
+            uint u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+            uint u4 = 0u, u5 = 0u, u6 = 0u, u7 = 0u;
+            #pragma clang loop unroll_count(2)
+            for (uint u = 0u; u < MN; ++u) {
+                const float prev = float(src[(u << U_SH) | r_hi]);
+                float c0, c1, c2, c3, c4, c5, c6, c7;
+                if (USE_SCOST) {
+                    c0 = prev + s_cost[hb >> 21];
+                    c1 = prev + s_cost[(hb + K_MUL1) >> 21];
+                    c2 = prev + s_cost[(hb + K_MUL2) >> 21];
+                    c3 = prev + s_cost[(hb + K_MUL3) >> 21];
+                    c4 = prev + s_cost[(hb + K_MUL4) >> 21];
+                    c5 = prev + s_cost[(hb + K_MUL5) >> 21];
+                    c6 = prev + s_cost[(hb + K_MUL6) >> 21];
+                    c7 = prev + s_cost[(hb + K_MUL7) >> 21];
+                } else {
+                    const float d0 = xp - lut2048_f32[hb >> 21];
+                    const float d1 = xp - lut2048_f32[(hb + K_MUL1) >> 21];
+                    const float d2 = xp - lut2048_f32[(hb + K_MUL2) >> 21];
+                    const float d3 = xp - lut2048_f32[(hb + K_MUL3) >> 21];
+                    const float d4 = xp - lut2048_f32[(hb + K_MUL4) >> 21];
+                    const float d5 = xp - lut2048_f32[(hb + K_MUL5) >> 21];
+                    const float d6 = xp - lut2048_f32[(hb + K_MUL6) >> 21];
+                    const float d7 = xp - lut2048_f32[(hb + K_MUL7) >> 21];
+                    c0 = prev + (USE_HW ? (wp * (d0 * d0)) : (d0 * d0));
+                    c1 = prev + (USE_HW ? (wp * (d1 * d1)) : (d1 * d1));
+                    c2 = prev + (USE_HW ? (wp * (d2 * d2)) : (d2 * d2));
+                    c3 = prev + (USE_HW ? (wp * (d3 * d3)) : (d3 * d3));
+                    c4 = prev + (USE_HW ? (wp * (d4 * d4)) : (d4 * d4));
+                    c5 = prev + (USE_HW ? (wp * (d5 * d5)) : (d5 * d5));
+                    c6 = prev + (USE_HW ? (wp * (d6 * d6)) : (d6 * d6));
+                    c7 = prev + (USE_HW ? (wp * (d7 * d7)) : (d7 * d7));
+                }
+                const bool t0 = (c0 < b0); b0 = t0 ? c0 : b0; u0 = t0 ? u : u0;
+                const bool t1 = (c1 < b1); b1 = t1 ? c1 : b1; u1 = t1 ? u : u1;
+                const bool t2 = (c2 < b2); b2 = t2 ? c2 : b2; u2 = t2 ? u : u2;
+                const bool t3 = (c3 < b3); b3 = t3 ? c3 : b3; u3 = t3 ? u : u3;
+                const bool t4 = (c4 < b4); b4 = t4 ? c4 : b4; u4 = t4 ? u : u4;
+                const bool t5 = (c5 < b5); b5 = t5 ? c5 : b5; u5 = t5 ? u : u5;
+                const bool t6 = (c6 < b6); b6 = t6 ? c6 : b6; u6 = t6 ? u : u6;
+                const bool t7 = (c7 < b7); b7 = t7 ? c7 : b7; u7 = t7 ? u : u7;
+                hb += H_STEP_U;
+            }
+            tfq5_store_half4(dst + rn0, half4(
+                tfq5_quant_half(b0, drift, INF_H),
+                tfq5_quant_half(b1, drift, INF_H),
+                tfq5_quant_half(b2, drift, INF_H),
+                tfq5_quant_half(b3, drift, INF_H)
+            ));
+            tfq5_store_half4(dst + rn0 + 4u, half4(
+                tfq5_quant_half(b4, drift, INF_H),
+                tfq5_quant_half(b5, drift, INF_H),
+                tfq5_quant_half(b6, drift, INF_H),
+                tfq5_quant_half(b7, drift, INF_H)
+            ));
+            if (KN == 2u) {
+                reinterpret_cast<device ushort*>(bpp)[k] = ushort(
+                    u0 | (u1 << 2u) | (u2 << 4u) | (u3 << 6u) |
+                    (u4 << 8u) | (u5 << 10u) | (u6 << 12u) | (u7 << 14u)
+                );
+            } else if (KN <= 4u) {
+                reinterpret_cast<device uint*>(bpp)[k] =
+                    u0 | (u1 << 4u) | (u2 << 8u) | (u3 << 12u) |
+                    (u4 << 16u) | (u5 << 20u) | (u6 << 24u) | (u7 << 28u);
+            } else {
+                *(device uchar4*)(bpp + rn0)      = uchar4(uchar(u0), uchar(u1), uchar(u2), uchar(u3));
+                *(device uchar4*)(bpp + rn0 + 4u) = uchar4(uchar(u4), uchar(u5), uchar(u6), uchar(u7));
+            }
+        }
+    } else if (KP == 2u && KN >= 2u) {
+        // 4-way rn-unrolled src reuse (2.0 bpw, 2.5 bpw even step)
+        constexpr uint RN4 = RN >> 2u;
+        constexpr uint U_SH = SH - KP;
+        for (uint k = tid; k < RN4; k += nthreads) {
+            const uint rn0 = k << 2u;
+            const uint r_hi = rn0 >> KP;
+            uint hb = rn0 * K_MUL1;
+            float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
+            uint u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+            TF_UNROLL
+            for (uint u = 0u; u < MN; ++u) {
+                const float prev = float(src[(u << U_SH) | r_hi]);
+                float c0, c1, c2, c3;
+                if (USE_SCOST) {
+                    c0 = prev + s_cost[hb >> 21];
+                    c1 = prev + s_cost[(hb + K_MUL1) >> 21];
+                    c2 = prev + s_cost[(hb + K_MUL2) >> 21];
+                    c3 = prev + s_cost[(hb + K_MUL3) >> 21];
+                } else {
+                    const float d0 = xp - lut2048_f32[hb >> 21];
+                    const float d1 = xp - lut2048_f32[(hb + K_MUL1) >> 21];
+                    const float d2 = xp - lut2048_f32[(hb + K_MUL2) >> 21];
+                    const float d3 = xp - lut2048_f32[(hb + K_MUL3) >> 21];
+                    c0 = prev + (USE_HW ? (wp * (d0 * d0)) : (d0 * d0));
+                    c1 = prev + (USE_HW ? (wp * (d1 * d1)) : (d1 * d1));
+                    c2 = prev + (USE_HW ? (wp * (d2 * d2)) : (d2 * d2));
+                    c3 = prev + (USE_HW ? (wp * (d3 * d3)) : (d3 * d3));
+                }
+                const bool t0 = (c0 < b0); b0 = t0 ? c0 : b0; u0 = t0 ? u : u0;
+                const bool t1 = (c1 < b1); b1 = t1 ? c1 : b1; u1 = t1 ? u : u1;
+                const bool t2 = (c2 < b2); b2 = t2 ? c2 : b2; u2 = t2 ? u : u2;
+                const bool t3 = (c3 < b3); b3 = t3 ? c3 : b3; u3 = t3 ? u : u3;
+                hb += H_STEP_U;
+            }
+            tfq5_store_half4(dst + rn0, half4(
+                tfq5_quant_half(b0, drift, INF_H),
+                tfq5_quant_half(b1, drift, INF_H),
+                tfq5_quant_half(b2, drift, INF_H),
+                tfq5_quant_half(b3, drift, INF_H)
+            ));
+            if (KN == 2u) {
+                bpp[k] = uchar(u0 | (u1 << 2u) | (u2 << 4u) | (u3 << 6u));
+            } else {
+                reinterpret_cast<device ushort*>(bpp)[k] = ushort(u0 | (u1 << 4u) | (u2 << 8u) | (u3 << 12u));
+            }
+        }
+    } else if (KP == 1u && KN == 2u) {
+        // 1.5 bpw even step: RN=16384, MN=4, SH=14 -> 4 states/iter -> 2-bit packed bp (4096 B)
+        constexpr uint RN4 = RN >> 2u; // 4096
+        for (uint k = tid; k < RN4; k += nthreads) {
+            const uint rn0 = k << 2u;
+            const uint r_hi0 = k << 1u;
+            const uint r_hi1 = r_hi0 | 1u;
+            uint hb = rn0 * K_MUL1;
+            float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
+            uint u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+            TF_UNROLL
+            for (uint u = 0u; u < 4u; ++u) {
+                const float prev0 = float(src[(u << 13u) | r_hi0]);
+                const float prev1 = float(src[(u << 13u) | r_hi1]);
+                const float d0 = xp - lut2048_f32[hb >> 21];
+                const float d1 = xp - lut2048_f32[(hb + K_MUL1) >> 21];
+                const float d2 = xp - lut2048_f32[(hb + K_MUL2) >> 21];
+                const float d3 = xp - lut2048_f32[(hb + K_MUL3) >> 21];
+                const float c0 = prev0 + (USE_HW ? (wp * (d0 * d0)) : (d0 * d0));
+                const float c1 = prev0 + (USE_HW ? (wp * (d1 * d1)) : (d1 * d1));
+                const float c2 = prev1 + (USE_HW ? (wp * (d2 * d2)) : (d2 * d2));
+                const float c3 = prev1 + (USE_HW ? (wp * (d3 * d3)) : (d3 * d3));
+                const bool t0 = (c0 < b0); b0 = t0 ? c0 : b0; u0 = t0 ? u : u0;
+                const bool t1 = (c1 < b1); b1 = t1 ? c1 : b1; u1 = t1 ? u : u1;
+                const bool t2 = (c2 < b2); b2 = t2 ? c2 : b2; u2 = t2 ? u : u2;
+                const bool t3 = (c3 < b3); b3 = t3 ? c3 : b3; u3 = t3 ? u : u3;
+                hb += H_STEP_U;
+            }
+            tfq5_store_half4(dst + rn0, half4(
+                tfq5_quant_half(b0, drift, INF_H),
+                tfq5_quant_half(b1, drift, INF_H),
+                tfq5_quant_half(b2, drift, INF_H),
+                tfq5_quant_half(b3, drift, INF_H)
+            ));
+            bpp[k] = uchar(u0 | (u1 << 2u) | (u2 << 4u) | (u3 << 6u));
+        }
+    } else {
+        // 1.5 bpw odd step (KP=2, KN=1): RN=32768, MN=2, SH=15 -> 8 states/iter -> 1-bit packed bp (4096 B)
+        constexpr uint RN8 = RN >> 3u; // 4096
+        constexpr uint U_SH = SH - KP; // 13
+        for (uint k = tid; k < RN8; k += nthreads) {
+            const uint rn0 = k << 3u;
+            uint packed_u = 0u;
+            TF_UNROLL
+            for (uint half_i = 0u; half_i < 2u; ++half_i) {
+                const uint rna = rn0 + (half_i << 2u);
+                const uint r_hi = rna >> KP;
+                uint hb = rna * K_MUL1;
+                float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
+                uint u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+                TF_UNROLL
+                for (uint u = 0u; u < 2u; ++u) {
+                    const float prev = float(src[(u << U_SH) | r_hi]);
+                    const float d0 = xp - lut2048_f32[hb >> 21];
+                    const float d1 = xp - lut2048_f32[(hb + K_MUL1) >> 21];
+                    const float d2 = xp - lut2048_f32[(hb + K_MUL2) >> 21];
+                    const float d3 = xp - lut2048_f32[(hb + K_MUL3) >> 21];
+                    const float c0 = prev + (USE_HW ? (wp * (d0 * d0)) : (d0 * d0));
+                    const float c1 = prev + (USE_HW ? (wp * (d1 * d1)) : (d1 * d1));
+                    const float c2 = prev + (USE_HW ? (wp * (d2 * d2)) : (d2 * d2));
+                    const float c3 = prev + (USE_HW ? (wp * (d3 * d3)) : (d3 * d3));
+                    const bool t0 = (c0 < b0); b0 = t0 ? c0 : b0; u0 = t0 ? u : u0;
+                    const bool t1 = (c1 < b1); b1 = t1 ? c1 : b1; u1 = t1 ? u : u1;
+                    const bool t2 = (c2 < b2); b2 = t2 ? c2 : b2; u2 = t2 ? u : u2;
+                    const bool t3 = (c3 < b3); b3 = t3 ? c3 : b3; u3 = t3 ? u : u3;
+                    hb += H_STEP_U;
+                }
+                tfq5_store_half4(dst + rna, half4(
+                    tfq5_quant_half(b0, drift, INF_H),
+                    tfq5_quant_half(b1, drift, INF_H),
+                    tfq5_quant_half(b2, drift, INF_H),
+                    tfq5_quant_half(b3, drift, INF_H)
+                ));
+                packed_u |= (u0 | (u1 << 1u) | (u2 << 2u) | (u3 << 3u)) << (half_i << 2u);
+            }
+            bpp[k] = uchar(packed_u);
+        }
+    }
+}
+
+template <uint KE, uint KO>
+static inline void finalize_tile_pack_parallel(
+    threadgroup float* smem_scratch, // >= 960 floats (3840 B), dead after best_s reduce
+    const device uchar* bp_base,
+    uint best_s,
+    const device float* x,
+    constant float* lut2048_f32,
+    device uint* words_out,
+    device float* q_out,
+    device float* stats_out,
+    uint tgid,
+    uint write_q,
+    uint tid,
+    uint nthreads
+) {
+    constexpr uint RATE_X2 = KE + KO;
+    constexpr uint NW = 4u * RATE_X2;
+    constexpr ulong BP_ROW_BYTES = (KE >= 4u) ? 2048ul : 4096ul;
+
+    threadgroup float*  sh_xx     = smem_scratch;
+    threadgroup float*  sh_xq     = sh_xx + 256u;
+    threadgroup float*  sh_qq     = sh_xq + 256u;
+    threadgroup ushort* sh_states = reinterpret_cast<threadgroup ushort*>(sh_qq + 256u);
+    threadgroup uchar*  sh_syms   = reinterpret_cast<threadgroup uchar*>(sh_states + 256u);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint st = best_s;
+        for (int p = 255; p >= 0; --p) {
+            sh_states[p] = ushort(st);
+            if ((p & 1) != 0) {
+                sh_syms[p] = uchar(st & ((1u << KO) - 1u));
+                const uint r_prev = st >> KO;
+                const uint u = tfq5_unpack_bp<KO>(bp_base + ulong(p - 1) * BP_ROW_BYTES, r_prev);
+                st = (u << (16u - KO)) | r_prev;
+            } else {
+                sh_syms[p] = uchar(st & ((1u << KE) - 1u));
+                if (p > 0) {
+                    const uint r_prev = st >> KE;
+                    const uint u = tfq5_unpack_bp<KE>(bp_base + ulong(p - 1) * BP_ROW_BYTES, r_prev);
+                    st = (u << (16u - KE)) | r_prev;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* qo = write_q ? (q_out + ulong(tgid) * 256ul) : nullptr;
+    for (uint p = tid; p < 256u; p += nthreads) {
+        const float qv = cb_tfq5_f32(uint(sh_states[p]), lut2048_f32);
+        if (write_q) qo[p] = qv;
+        const float xv = x[p];
+        sh_xx[p] = xv * xv;
+        sh_xq[p] = xv * qv;
+        sh_qq[p] = qv * qv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4-simdgroup concurrent finalize (nthreads >= 256 always):
+    //   sg 0 (tid=0):   bit-exact sequential FP32 sum of sh_xx[0..255]
+    //   sg 2 (tid=64):  bit-exact sequential FP32 sum of sh_xq[0..255]
+    //   sg 4 (tid=128): bit-exact sequential FP32 sum of sh_qq[0..255]
+    //   sg 6..7 (tid=192..192+NW-1): NW-way parallel word bit-packing -> words_out
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (uint p = 0u; p < 256u; ++p) s = s + sh_xx[p];
+        stats_out[ulong(tgid) * 3ul + 0ul] = s;
+    } else if (tid == 64u) {
+        float s = 0.0f;
+        for (uint p = 0u; p < 256u; ++p) s = s + sh_xq[p];
+        stats_out[ulong(tgid) * 3ul + 1ul] = s;
+    } else if (tid == 128u) {
+        float s = 0.0f;
+        for (uint p = 0u; p < 256u; ++p) s = s + sh_qq[p];
+        stats_out[ulong(tgid) * 3ul + 2ul] = s;
+    } else if (tid >= 192u && tid < 192u + NW) {
+        const uint w = tid - 192u;
+        const uint b0 = w << 5u;
+        const uint b1 = b0 + 32u;
+        const uint pair0 = b0 / RATE_X2;
+        uint p = pair0 << 1u;
+        uint bp = pair0 * RATE_X2;
+        uint word = 0u;
+        while (p < 256u && bp < b1) {
+            const uint kp = (p & 1u) ? KO : KE;
+            const uint be = bp + kp;
+            if (be > b0) {
+                uint val = uint(sh_syms[p]);
+                if (bp < b0) {
+                    val &= (1u << (be - b0)) - 1u;
+                }
+                const int shift = int(b1) - int(be);
+                if (shift >= 0) {
+                    word |= (val << uint(shift));
+                } else {
+                    word |= (val >> uint(-shift));
+                }
+            }
+            bp = be;
+            ++p;
+        }
+        words_out[ulong(tgid) * ulong(NW) + w] = word;
+    }
+}
+
+// Symmetric all-TG core (KE == KO, M0 & M1 both in TG SRAM: 3.0, 4.0, 5.0 bpw) -> single compact loop!
+template <uint K, bool USE_SCOST>
+static inline void tfq5_viterbi_exact_sym_tg_metal(
+    threadgroup half* M0,
+    threadgroup half* M1,
+    threadgroup float* s_cost,
+    threadgroup float* smem_scratch,
+    const device float* tiles_in,
+    const device float* h_weights,
+    const device float* drift_in,
+    constant float* lut2048_f32,
+    device uchar* bp_buf,
+    device uint* words_out,
+    device float* q_out,
+    device float* stats_out,
+    constant Tfq5VitParams& P,
+    device float* red_c,
+    device uint*  red_s,
+    uint tgid,
+    uint tid,
+    uint nthreads,
+    uint sg,
+    uint lane
+) {
+    constexpr uint R_STATES = 65536u >> K;
+    constexpr ulong BP_ROW_BYTES = (K >= 4u) ? 2048ul : 4096ul;
+    constexpr uint K_MUL1 = 0x61C88647u;
+
+    const float drift = drift_in[tgid];
+    const half INF_H = as_type<half>(ushort(0x7C00u));
+    const uint n_sg = nthreads >> 5u;
+
+    const device float* x = tiles_in + ulong(tgid) * 256ul;
+    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
+    device uchar* bp_base = bp_buf + ulong(tgid) * (255ul * BP_ROW_BYTES);
+    device float* dc = red_c + ulong(tgid) * 32ul;
+    device uint*  ds = red_s + ulong(tgid) * 32ul;
+
+    const uint r0 = 0x5A5Au & ((1u << (16u - K)) - 1u);
+    for (uint r = tid; r < R_STATES; r += nthreads) {
+        M0[r] = (r == r0) ? half(0.0f) : INF_H;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool flip = false;
+    for (uint p = 0u; p < 255u; ++p) {
+        const float xp = x[p], wp = hw ? hw[p] : 1.0f;
+        if (USE_SCOST) {
+            for (uint i = tid; i < 2048u; i += nthreads) {
+                const float d = xp - lut2048_f32[i];
+                s_cost[i] = wp * (d * d);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup half* src = flip ? M1 : M0;
+        threadgroup half* dst = flip ? M0 : M1;
+        tfq5_viterbi_step<K, K, USE_SCOST, !USE_SCOST>(
+            src, dst, s_cost, lut2048_f32, bp_base + ulong(p) * BP_ROW_BYTES, xp, wp, drift, tid, nthreads
+        );
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        flip = !flip;
+    }
+
+    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
+    if (USE_SCOST) {
+        for (uint i = tid; i < 2048u; i += nthreads) {
+            const float d = xp - lut2048_f32[i];
+            s_cost[i] = wp * (d * d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float lb = 1e38f;
+    uint ls = 0xFFFFFFFFu;
+    for (uint s = tid; s < 65536u; s += nthreads) {
+        const float prev = float(M1[s >> K]);
+        float c;
+        if (USE_SCOST) {
+            c = prev + s_cost[(s * K_MUL1) >> 21];
+        } else {
+            const float d = xp - cb_tfq5_f32(s, lut2048_f32);
+            c = prev + wp * (d * d);
+        }
+        const bool take = (c < lb);
+        lb = take ? c : lb;
+        ls = take ? s : ls;
+    }
+    const uint best_s = dev_reduce_argmin(lb, ls, dc, ds, sg, lane, n_sg);
+
+    finalize_tile_pack_parallel<K, K>(
+        smem_scratch, bp_base, best_s, x, lut2048_f32, words_out, q_out, stats_out, tgid, P.write_q, tid, nthreads
+    );
+}
+
+// Asymmetric or hybrid (device M0 / TG M1) core (1.5, 2.0, 2.5, 3.5, 4.5 bpw)
+template <uint KE, uint KO, bool USE_SCOST, typename M0Ptr, typename M1Ptr>
+static inline void tfq5_viterbi_exact_core_metal(
+    M0Ptr M0,
+    M1Ptr M1,
+    threadgroup float* s_cost,
+    threadgroup float* smem_scratch,
+    const device float* tiles_in,
+    const device float* h_weights,
+    const device float* drift_in,
+    constant float* lut2048_f32,
+    device uchar* bp_buf,
+    device uint* words_out,
+    device float* q_out,
+    device float* stats_out,
+    constant Tfq5VitParams& P,
+    device float* red_c,
+    device uint*  red_s,
+    uint tgid,
+    uint tid,
+    uint nthreads,
+    uint sg,
+    uint lane
+) {
+    constexpr uint R_EVEN = 65536u >> KE;
+    constexpr ulong BP_ROW_BYTES = (KE >= 4u) ? 2048ul : 4096ul;
+    constexpr uint K_MUL1 = 0x61C88647u;
+
+    const float drift = drift_in[tgid];
+    const half INF_H = as_type<half>(ushort(0x7C00u));
+    const uint n_sg = nthreads >> 5u;
+
+    const device float* x = tiles_in + ulong(tgid) * 256ul;
+    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
+    device uchar* bp_base = bp_buf + ulong(tgid) * (255ul * BP_ROW_BYTES);
+    device float* dc = red_c + ulong(tgid) * 32ul;
+    device uint*  ds = red_s + ulong(tgid) * 32ul;
+
+    const uint r0 = 0x5A5Au & ((1u << (16u - KE)) - 1u);
+    for (uint r = tid; r < R_EVEN; r += nthreads) {
+        M0[r] = (r == r0) ? half(0.0f) : INF_H;
+    }
+    tfq5_barrier_for(M0);
+
+    for (uint p = 0u; p < 254u; p += 2u) {
+        {
+            const float xp = x[p], wp = hw ? hw[p] : 1.0f;
+            if (USE_SCOST) {
+                for (uint i = tid; i < 2048u; i += nthreads) {
+                    const float d = xp - lut2048_f32[i];
+                    s_cost[i] = wp * (d * d);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            tfq5_viterbi_step<KE, KO, USE_SCOST, !USE_SCOST>(
+                M0, M1, s_cost, lut2048_f32, bp_base + ulong(p) * BP_ROW_BYTES, xp, wp, drift, tid, nthreads
+            );
+            tfq5_barrier_for(M1);
+        }
+        {
+            const uint p1 = p + 1u;
+            const float xp = x[p1], wp = hw ? hw[p1] : 1.0f;
+            if (USE_SCOST) {
+                for (uint i = tid; i < 2048u; i += nthreads) {
+                    const float d = xp - lut2048_f32[i];
+                    s_cost[i] = wp * (d * d);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            tfq5_viterbi_step<KO, KE, USE_SCOST, !USE_SCOST>(
+                M1, M0, s_cost, lut2048_f32, bp_base + ulong(p1) * BP_ROW_BYTES, xp, wp, drift, tid, nthreads
+            );
+            tfq5_barrier_for(M0);
+        }
+    }
+    // Final forward step p = 254 (even): M0 -> M1
+    {
+        const float xp = x[254], wp = hw ? hw[254] : 1.0f;
+        if (USE_SCOST) {
+            for (uint i = tid; i < 2048u; i += nthreads) {
+                const float d = xp - lut2048_f32[i];
+                s_cost[i] = wp * (d * d);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        tfq5_viterbi_step<KE, KO, USE_SCOST, !USE_SCOST>(
+            M0, M1, s_cost, lut2048_f32, bp_base + 254ul * BP_ROW_BYTES, xp, wp, drift, tid, nthreads
+        );
+        tfq5_barrier_for(M1);
+    }
+
+    // Final step p = 255: read M1[s >> KO] and reduce argmin
+    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
+    if (USE_SCOST) {
+        for (uint i = tid; i < 2048u; i += nthreads) {
+            const float d = xp - lut2048_f32[i];
+            s_cost[i] = wp * (d * d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float lb = 1e38f;
+    uint ls = 0xFFFFFFFFu;
+    for (uint s = tid; s < 65536u; s += nthreads) {
+        const float prev = float(M1[s >> KO]);
+        float c;
+        if (USE_SCOST) {
+            c = prev + s_cost[(s * K_MUL1) >> 21];
+        } else {
+            const float d = xp - cb_tfq5_f32(s, lut2048_f32);
+            c = prev + wp * (d * d);
+        }
+        const bool take = (c < lb);
+        lb = take ? c : lb;
+        ls = take ? s : ls;
+    }
+    const uint best_s = dev_reduce_argmin(lb, ls, dc, ds, sg, lane, n_sg);
+
+    finalize_tile_pack_parallel<KE, KO>(
+        smem_scratch, bp_base, best_s, x, lut2048_f32, words_out, q_out, stats_out, tgid, P.write_q, tid, nthreads
+    );
+}
+
+// --- 8 Compile-Time Specialized Bit-Exact 65,536-State Viterbi Kernels (1.5..5.0 bpw) ---
+// Uses pre-converted constant float lut2048_f32 (zero inner f16->f32 casts), 8-way rn reuse
+// for KP>=3 + TG s_cost where <=32 KiB TG SRAM fits, bit-packed backpointers (2048..4096 B/step),
+// branchless argmin, and parallel backward decode/pack.
+
+// 1.5 bpw (rate_x2 = 3, KE=1, KO=2): M0[32768] in device, M1[16384] in 32 KiB TG SRAM, 1-bit/2-bit packed bp
+kernel void tfq5_viterbi_exact_r3(
     const device float* tiles_in   [[buffer(0)]],
     const device float* h_weights  [[buffer(1)]],
     const device float* drift_in   [[buffer(2)]],
-    constant half* lut2048         [[buffer(3)]],
+    constant float* lut2048_f32    [[buffer(3)]],
     device uchar* bp_buf           [[buffer(4)]],
     device uint* words_out         [[buffer(5)]],
     device float* q_out            [[buffer(6)]],
@@ -275,6 +860,7 @@ kernel void tfq5_viterbi_exact_tg4k(
     constant Tfq5VitParams& P      [[buffer(8)]],
     device float* red_c            [[buffer(9)]],
     device uint*  red_s            [[buffer(10)]],
+    device half* cost_scratch      [[buffer(11)]],
     uint tgid     [[threadgroup_position_in_grid]],
     uint tid      [[thread_index_in_threadgroup]],
     uint nthreads [[threads_per_threadgroup]],
@@ -282,214 +868,22 @@ kernel void tfq5_viterbi_exact_tg4k(
     uint lane     [[thread_index_in_simdgroup]]
 ) {
     if (tgid >= P.num_tiles) return;
-    const uint ke = P.k_even, ko = P.k_odd;
-    const ulong bps = ulong(P.bp_stride);
-    const float drift = drift_in[tgid];
-    const half INF_H = as_type<half>(ushort(0x7C00u));
-    const uint n_sg = nthreads >> 5u;
-
-    threadgroup half M0[4096];
-    threadgroup half M1[4096];
-    threadgroup float sm_c[32];
-    threadgroup uint  sm_s[32];
-
-    const device float* x = tiles_in + ulong(tgid) * 256ul;
-    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
-    device uchar* bp_base = bp_buf + ulong(tgid) * (255ul * bps);
-
-    const uint r0 = 0x5A5Au & ((1u << (16u - ke)) - 1u);
-    const uint R0 = 65536u >> ke;
-    for (uint r = tid; r < R0; r += nthreads) M0[r] = (r == r0) ? half(0.0f) : INF_H;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    bool flip = false;
-    for (uint p = 0u; p < 255u; ++p) {
-        const uint kp = (p & 1u) ? ko : ke;
-        const uint kn = (p & 1u) ? ke : ko;
-        const uint Rn = 65536u >> kn, mn = 1u << kn, sh = 16u - kn;
-        const uint Rn4 = Rn >> 2u;
-        const float xp = x[p], wp = hw ? hw[p] : 1.0f;
-        threadgroup half* src = flip ? M1 : M0;
-        threadgroup half* dst = flip ? M0 : M1;
-        device uchar* bpp = bp_base + ulong(p) * bps;
-
-        for (uint k = tid; k < Rn4; k += nthreads) {
-            const uint rn0 = k << 2u;
-            const uint r_hi = rn0 >> kp;
-            const uint u_sh = sh - kp;
-            float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
-            uchar u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-            for (uint u = 0u; u < mn; ++u) {
-                const float prev = float(src[(u << u_sh) | r_hi]);
-                const uint s0 = (u << sh) | rn0;
-                float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = prev + wp * (d0 * d0);
-                float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = prev + wp * (d1 * d1);
-                float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = prev + wp * (d2 * d2);
-                float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = prev + wp * (d3 * d3);
-                if (c0 < b0) { b0 = c0; u0 = uchar(u); }
-                if (c1 < b1) { b1 = c1; u1 = uchar(u); }
-                if (c2 < b2) { b2 = c2; u2 = uchar(u); }
-                if (c3 < b3) { b3 = c3; u3 = uchar(u); }
-            }
-            half4 dh = half4(
-                (b0 < 1e30f) ? half(min(max(b0 - drift, -60000.0f), 60000.0f)) : INF_H,
-                (b1 < 1e30f) ? half(min(max(b1 - drift, -60000.0f), 60000.0f)) : INF_H,
-                (b2 < 1e30f) ? half(min(max(b2 - drift, -60000.0f), 60000.0f)) : INF_H,
-                (b3 < 1e30f) ? half(min(max(b3 - drift, -60000.0f), 60000.0f)) : INF_H
-            );
-            *(threadgroup half4*)(dst + rn0) = dh;
-            *(device uchar4*)(bpp + rn0) = uchar4(u0, u1, u2, u3);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        flip = !flip;
-    }
-
-    threadgroup half* src_last = flip ? M1 : M0;
-    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
-    float lb = 1e38f; uint ls = 0xFFFFFFFFu;
-    for (uint s = tid; s < 65536u; s += nthreads) {
-        float prev = float(src_last[s >> ko]);
-        float d = xp - cb_tfq5(s, lut2048);
-        float c = prev + wp * (d * d);
-        if (c < lb) { lb = c; ls = s; }
-    }
-    uint best_s = tg_reduce_argmin(lb, ls, sm_c, sm_s, sg, lane, n_sg);
-    (void)red_c; (void)red_s;
-
-    if (tid == 0) {
-        uchar syms[256];
-        uint st = best_s;
-        for (int p = 255; p >= 0; --p) {
-            uint kp = (p & 1) ? ko : ke;
-            syms[p] = uchar(st & ((1u << kp) - 1u));
-            if (p > 0) {
-                uint r_prev = st >> kp;
-                uint u = uint(bp_base[ulong(p - 1) * bps + r_prev]);
-                st = (u << (16u - kp)) | r_prev;
-            }
-        }
-        finalize_tile_pack(syms, x, lut2048, words_out, q_out, stats_out, tgid, ke, ko, P.rate_x2, P.write_q);
-    }
+    threadgroup half4 M1_v[4096]; // 32.00 KiB TG SRAM
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    threadgroup float* scratch = reinterpret_cast<threadgroup float*>(M1_v);
+    device half* M0 = cost_scratch + ulong(tgid) * 32768ul;
+    tfq5_viterbi_exact_core_metal<1u, 2u, false>(
+        M0, M1, scratch, scratch, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
 }
 
-// 2) Exact 65,536-state Viterbi (TG-resident 32 KiB: rate_x2 in {6, 7} -> 3.0, 3.5 bpw)
-//    4-way rn-unrolled src reuse + branchless + coalesced half4/uchar4 + dynamic 256..1024 threads.
-kernel void tfq5_viterbi_exact_tg8k(
-    const device float* tiles_in   [[buffer(0)]],
-    const device float* h_weights  [[buffer(1)]],
-    const device float* drift_in   [[buffer(2)]],
-    constant half* lut2048         [[buffer(3)]],
-    device uchar* bp_buf           [[buffer(4)]],
-    device uint* words_out         [[buffer(5)]],
-    device float* q_out            [[buffer(6)]],
-    device float* stats_out        [[buffer(7)]],
-    constant Tfq5VitParams& P      [[buffer(8)]],
-    device float* red_c            [[buffer(9)]],
-    device uint*  red_s            [[buffer(10)]],
-    uint tgid     [[threadgroup_position_in_grid]],
-    uint tid      [[thread_index_in_threadgroup]],
-    uint nthreads [[threads_per_threadgroup]],
-    uint sg       [[simdgroup_index_in_threadgroup]],
-    uint lane     [[thread_index_in_simdgroup]]
-) {
-    if (tgid >= P.num_tiles) return;
-    const uint ke = P.k_even, ko = P.k_odd;
-    const ulong bps = ulong(P.bp_stride);
-    const float drift = drift_in[tgid];
-    const half INF_H = as_type<half>(ushort(0x7C00u));
-    const uint n_sg = nthreads >> 5u;
-
-    threadgroup half M0[8192];
-    threadgroup half M1[8192];
-
-    const device float* x = tiles_in + ulong(tgid) * 256ul;
-    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
-    device uchar* bp_base = bp_buf + ulong(tgid) * (255ul * bps);
-    device float* dc = red_c + ulong(tgid) * ulong(n_sg);
-    device uint*  ds = red_s + ulong(tgid) * ulong(n_sg);
-
-    const uint r0 = 0x5A5Au & ((1u << (16u - ke)) - 1u);
-    const uint R0 = 65536u >> ke;
-    for (uint r = tid; r < R0; r += nthreads) M0[r] = (r == r0) ? half(0.0f) : INF_H;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    bool flip = false;
-    for (uint p = 0u; p < 255u; ++p) {
-        const uint kp = (p & 1u) ? ko : ke;
-        const uint kn = (p & 1u) ? ke : ko;
-        const uint Rn = 65536u >> kn, mn = 1u << kn, sh = 16u - kn;
-        const uint Rn4 = Rn >> 2u;
-        const float xp = x[p], wp = hw ? hw[p] : 1.0f;
-        threadgroup half* src = flip ? M1 : M0;
-        threadgroup half* dst = flip ? M0 : M1;
-        device uchar* bpp = bp_base + ulong(p) * bps;
-
-        for (uint k = tid; k < Rn4; k += nthreads) {
-            const uint rn0 = k << 2u;
-            const uint r_hi = rn0 >> kp;
-            const uint u_sh = sh - kp;
-            float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
-            uchar u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-            for (uint u = 0u; u < mn; ++u) {
-                const float prev = float(src[(u << u_sh) | r_hi]);
-                const uint s0 = (u << sh) | rn0;
-                float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = prev + wp * (d0 * d0);
-                float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = prev + wp * (d1 * d1);
-                float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = prev + wp * (d2 * d2);
-                float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = prev + wp * (d3 * d3);
-                if (c0 < b0) { b0 = c0; u0 = uchar(u); }
-                if (c1 < b1) { b1 = c1; u1 = uchar(u); }
-                if (c2 < b2) { b2 = c2; u2 = uchar(u); }
-                if (c3 < b3) { b3 = c3; u3 = uchar(u); }
-            }
-            half4 dh = half4(
-                (b0 < 1e30f) ? half(min(max(b0 - drift, -60000.0f), 60000.0f)) : INF_H,
-                (b1 < 1e30f) ? half(min(max(b1 - drift, -60000.0f), 60000.0f)) : INF_H,
-                (b2 < 1e30f) ? half(min(max(b2 - drift, -60000.0f), 60000.0f)) : INF_H,
-                (b3 < 1e30f) ? half(min(max(b3 - drift, -60000.0f), 60000.0f)) : INF_H
-            );
-            *(threadgroup half4*)(dst + rn0) = dh;
-            *(device uchar4*)(bpp + rn0) = uchar4(u0, u1, u2, u3);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        flip = !flip;
-    }
-
-    threadgroup half* src_last = flip ? M1 : M0;
-    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
-    float lb = 1e38f; uint ls = 0xFFFFFFFFu;
-    for (uint s = tid; s < 65536u; s += nthreads) {
-        float prev = float(src_last[s >> ko]);
-        float d = xp - cb_tfq5(s, lut2048);
-        float c = prev + wp * (d * d);
-        if (c < lb) { lb = c; ls = s; }
-    }
-    uint best_s = dev_reduce_argmin(lb, ls, dc, ds, sg, lane, n_sg);
-
-    if (tid == 0) {
-        uchar syms[256];
-        uint st = best_s;
-        for (int p = 255; p >= 0; --p) {
-            uint kp = (p & 1) ? ko : ke;
-            syms[p] = uchar(st & ((1u << kp) - 1u));
-            if (p > 0) {
-                uint r_prev = st >> kp;
-                uint u = uint(bp_base[ulong(p - 1) * bps + r_prev]);
-                st = (u << (16u - kp)) | r_prev;
-            }
-        }
-        finalize_tile_pack(syms, x, lut2048, words_out, q_out, stats_out, tgid, ke, ko, P.rate_x2, P.write_q);
-    }
-}
-
-// 3a) Specialized Turbo Exact 65,536-state Viterbi for 2.0 bpw (rate_x2 == 4, ke=2, ko=2):
-//     Holds half the ping-pong M_tg[16384] (32 KiB) IN ON-CHIP THREADGROUP SRAM!
-//     4x src register reuse + coalesced half4 dst + 2-bit packed backpointers (4x less DRAM traffic!)
+// 2.0 bpw (rate_x2 = 4, KE=2, KO=2): M0[16384] in device, M1[16384] in 32 KiB TG SRAM, 2-bit packed bp
 kernel void tfq5_viterbi_exact_r4(
     const device float* tiles_in   [[buffer(0)]],
     const device float* h_weights  [[buffer(1)]],
     const device float* drift_in   [[buffer(2)]],
-    constant half* lut2048         [[buffer(3)]],
+    constant float* lut2048_f32    [[buffer(3)]],
     device uchar* bp_buf           [[buffer(4)]],
     device uint* words_out         [[buffer(5)]],
     device float* q_out            [[buffer(6)]],
@@ -505,199 +899,22 @@ kernel void tfq5_viterbi_exact_r4(
     uint lane     [[thread_index_in_simdgroup]]
 ) {
     if (tgid >= P.num_tiles) return;
-    const float drift = drift_in[tgid];
-    const half INF_H = as_type<half>(ushort(0x7C00u));
-    const uint n_sg = nthreads >> 5u;
-
-    // Exact 32.00 KiB on-chip TG SRAM (uses dev_reduce_argmin at end so 0 extra TG bytes!)
-    threadgroup half M_tg[16384];
-
-    const device float* x = tiles_in + ulong(tgid) * 256ul;
-    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
-    // 4096 packed bytes per step (2 bits x 4 states per byte) -> 4x smaller bp_buf!
-    device uchar* bp_base = bp_buf + ulong(tgid) * (255ul * 4096ul);
-    device half* M_dev = cost_scratch + ulong(tgid) * (2ul * 16384ul);
-    device float* dc = red_c + ulong(tgid) * ulong(n_sg);
-    device uint*  ds = red_s + ulong(tgid) * ulong(n_sg);
-
-    const uint r0 = 0x5A5Au & 0x3FFFu;
-    for (uint r = tid; r < 16384u; r += nthreads) M_dev[r] = (r == r0) ? half(0.0f) : INF_H;
-    threadgroup_barrier(mem_flags::mem_device);
-
-    for (uint p = 0u; p < 255u; ++p) {
-        const float xp = x[p], wp = hw ? hw[p] : 1.0f;
-        device uchar* bpp = bp_base + ulong(p) * 4096ul;
-        if ((p & 1u) == 0u) {
-            // Even step: read M_dev -> write M_tg (on-chip 32 KiB SRAM, zero device cost write!)
-            for (uint k = tid; k < 4096u; k += nthreads) {
-                const uint rn0 = k << 2u;
-                const float p0 = float(M_dev[k]);
-                const float p1 = float(M_dev[k + 4096u]);
-                const float p2 = float(M_dev[k + 8192u]);
-                const float p3 = float(M_dev[k + 12288u]);
-
-                float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
-                uchar u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-
-                {
-                    uint s0 = rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p0 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p0 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p0 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p0 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 0; }
-                    if (c1 < b1) { b1 = c1; u1 = 0; }
-                    if (c2 < b2) { b2 = c2; u2 = 0; }
-                    if (c3 < b3) { b3 = c3; u3 = 0; }
-                }
-                {
-                    uint s0 = 16384u | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p1 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p1 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p1 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p1 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 1; }
-                    if (c1 < b1) { b1 = c1; u1 = 1; }
-                    if (c2 < b2) { b2 = c2; u2 = 1; }
-                    if (c3 < b3) { b3 = c3; u3 = 1; }
-                }
-                {
-                    uint s0 = 32768u | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p2 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p2 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p2 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p2 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 2; }
-                    if (c1 < b1) { b1 = c1; u1 = 2; }
-                    if (c2 < b2) { b2 = c2; u2 = 2; }
-                    if (c3 < b3) { b3 = c3; u3 = 2; }
-                }
-                {
-                    uint s0 = 49152u | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p3 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p3 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p3 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p3 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 3; }
-                    if (c1 < b1) { b1 = c1; u1 = 3; }
-                    if (c2 < b2) { b2 = c2; u2 = 3; }
-                    if (c3 < b3) { b3 = c3; u3 = 3; }
-                }
-
-                *(threadgroup half4*)(M_tg + rn0) = half4(
-                    (b0 < 1e30f) ? half(min(max(b0 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b1 < 1e30f) ? half(min(max(b1 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b2 < 1e30f) ? half(min(max(b2 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b3 < 1e30f) ? half(min(max(b3 - drift, -60000.0f), 60000.0f)) : INF_H
-                );
-                bpp[k] = uchar(u0 | (u1 << 2u) | (u2 << 4u) | (u3 << 6u));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
-            // Odd step: read M_tg (on-chip 32 KiB SRAM, zero device cost read!) -> write M_dev
-            for (uint k = tid; k < 4096u; k += nthreads) {
-                const uint rn0 = k << 2u;
-                const float p0 = float(M_tg[k]);
-                const float p1 = float(M_tg[k + 4096u]);
-                const float p2 = float(M_tg[k + 8192u]);
-                const float p3 = float(M_tg[k + 12288u]);
-
-                float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
-                uchar u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-
-                {
-                    uint s0 = rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p0 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p0 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p0 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p0 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 0; }
-                    if (c1 < b1) { b1 = c1; u1 = 0; }
-                    if (c2 < b2) { b2 = c2; u2 = 0; }
-                    if (c3 < b3) { b3 = c3; u3 = 0; }
-                }
-                {
-                    uint s0 = 16384u | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p1 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p1 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p1 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p1 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 1; }
-                    if (c1 < b1) { b1 = c1; u1 = 1; }
-                    if (c2 < b2) { b2 = c2; u2 = 1; }
-                    if (c3 < b3) { b3 = c3; u3 = 1; }
-                }
-                {
-                    uint s0 = 32768u | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p2 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p2 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p2 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p2 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 2; }
-                    if (c1 < b1) { b1 = c1; u1 = 2; }
-                    if (c2 < b2) { b2 = c2; u2 = 2; }
-                    if (c3 < b3) { b3 = c3; u3 = 2; }
-                }
-                {
-                    uint s0 = 49152u | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = p3 + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = p3 + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = p3 + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = p3 + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = 3; }
-                    if (c1 < b1) { b1 = c1; u1 = 3; }
-                    if (c2 < b2) { b2 = c2; u2 = 3; }
-                    if (c3 < b3) { b3 = c3; u3 = 3; }
-                }
-
-                *(device half4*)(M_dev + rn0) = half4(
-                    (b0 < 1e30f) ? half(min(max(b0 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b1 < 1e30f) ? half(min(max(b1 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b2 < 1e30f) ? half(min(max(b2 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b3 < 1e30f) ? half(min(max(b3 - drift, -60000.0f), 60000.0f)) : INF_H
-                );
-                bpp[k] = uchar(u0 | (u1 << 2u) | (u2 << 4u) | (u3 << 6u));
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-        }
-    }
-
-    // p=254 was even, so M_tg[16384] in TG SRAM holds final source costs!
-    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
-    float lb = 1e38f; uint ls = 0xFFFFFFFFu;
-    for (uint s = tid; s < 65536u; s += nthreads) {
-        float prev = float(M_tg[s >> 2u]);
-        float d = xp - cb_tfq5(s, lut2048);
-        float c = prev + wp * (d * d);
-        if (c < lb) { lb = c; ls = s; }
-    }
-    uint best_s = dev_reduce_argmin(lb, ls, dc, ds, sg, lane, n_sg);
-
-    if (tid == 0) {
-        uchar syms[256];
-        uint st = best_s;
-        for (int p = 255; p >= 0; --p) {
-            syms[p] = uchar(st & 3u);
-            if (p > 0) {
-                uint r_prev = st >> 2u;
-                uint pk = uint(bp_base[ulong(p - 1) * 4096ul + (r_prev >> 2u)]);
-                uint u = (pk >> ((r_prev & 3u) * 2u)) & 3u;
-                st = (u << 14u) | r_prev;
-            }
-        }
-        finalize_tile_pack(syms, x, lut2048, words_out, q_out, stats_out, tgid, 2u, 2u, 4u, P.write_q);
-    }
+    threadgroup half4 M1_v[4096]; // 32.00 KiB TG SRAM
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    threadgroup float* scratch = reinterpret_cast<threadgroup float*>(M1_v);
+    device half* M0 = cost_scratch + ulong(tgid) * 16384ul;
+    tfq5_viterbi_exact_core_metal<2u, 2u, false>(
+        M0, M1, scratch, scratch, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
 }
 
-// 3b) Specialized Turbo Exact 65,536-state Viterbi for 2.5 bpw (rate_x2 == 5, ke=2, ko=3):
-//     Holds M_odd[8192] (16 KiB) IN ON-CHIP THREADGROUP SRAM!
-//     Even steps: 4x src reuse, zero device cost writes, TG-only barrier, 3-bit packed ushort bp.
-//     Odd steps:  ZERO device src reads (8x TG reuse!), coalesced half4 M_even, 2-bit packed ushort bp.
+// 2.5 bpw (rate_x2 = 5, KE=2, KO=3): M0[16384] in device, M1[8192] + s_cost[2048] = 24 KiB TG SRAM, 4-bit/2-bit bp
 kernel void tfq5_viterbi_exact_r5(
     const device float* tiles_in   [[buffer(0)]],
     const device float* h_weights  [[buffer(1)]],
     const device float* drift_in   [[buffer(2)]],
-    constant half* lut2048         [[buffer(3)]],
+    constant float* lut2048_f32    [[buffer(3)]],
     device uchar* bp_buf           [[buffer(4)]],
     device uint* words_out         [[buffer(5)]],
     device float* q_out            [[buffer(6)]],
@@ -713,139 +930,22 @@ kernel void tfq5_viterbi_exact_r5(
     uint lane     [[thread_index_in_simdgroup]]
 ) {
     if (tgid >= P.num_tiles) return;
-    const float drift = drift_in[tgid];
-    const half INF_H = as_type<half>(ushort(0x7C00u));
-    const uint n_sg = nthreads >> 5u;
-
-    threadgroup half M_odd[8192];
-    threadgroup float sm_c[32];
-    threadgroup uint  sm_s[32];
-
-    const device float* x = tiles_in + ulong(tgid) * 256ul;
-    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
-    // 2048 ushort (= 4096 bytes) per step -> 4x smaller bp_buf!
-    device ushort* bp16_base = reinterpret_cast<device ushort*>(bp_buf) + ulong(tgid) * (255ul * 2048ul);
-    device half* M_even = cost_scratch + ulong(tgid) * 16384ul;
-
-    const uint r0 = 0x5A5Au & 0x3FFFu;
-    for (uint r = tid; r < 16384u; r += nthreads) M_even[r] = (r == r0) ? half(0.0f) : INF_H;
-    threadgroup_barrier(mem_flags::mem_device);
-
-    for (uint p = 0u; p < 255u; ++p) {
-        const float xp = x[p], wp = hw ? hw[p] : 1.0f;
-        device ushort* bpp = bp16_base + ulong(p) * 2048ul;
-        if ((p & 1u) == 0u) {
-            // Even step: kp=2, kn=3, Rn=8192, mn=8, sh=13 -> reads M_even[16384], writes M_odd[8192] (TG!)
-            for (uint k = tid; k < 2048u; k += nthreads) {
-                const uint rn0 = k << 2u;
-                float b0 = 1e38f, b1 = 1e38f, b2 = 1e38f, b3 = 1e38f;
-                uint u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-                TF_UNROLL
-                for (uint u = 0u; u < 8u; ++u) {
-                    const float prev = float(M_even[(u << 11u) | k]);
-                    const uint s0 = (u << 13u) | rn0;
-                    float d0 = xp - cb_tfq5(s0,      lut2048); float c0 = prev + wp * (d0 * d0);
-                    float d1 = xp - cb_tfq5(s0 + 1u, lut2048); float c1 = prev + wp * (d1 * d1);
-                    float d2 = xp - cb_tfq5(s0 + 2u, lut2048); float c2 = prev + wp * (d2 * d2);
-                    float d3 = xp - cb_tfq5(s0 + 3u, lut2048); float c3 = prev + wp * (d3 * d3);
-                    if (c0 < b0) { b0 = c0; u0 = u; }
-                    if (c1 < b1) { b1 = c1; u1 = u; }
-                    if (c2 < b2) { b2 = c2; u2 = u; }
-                    if (c3 < b3) { b3 = c3; u3 = u; }
-                }
-                *(threadgroup half4*)(M_odd + rn0) = half4(
-                    (b0 < 1e30f) ? half(min(max(b0 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b1 < 1e30f) ? half(min(max(b1 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b2 < 1e30f) ? half(min(max(b2 - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (b3 < 1e30f) ? half(min(max(b3 - drift, -60000.0f), 60000.0f)) : INF_H
-                );
-                bpp[k] = ushort(u0 | (u1 << 3u) | (u2 << 6u) | (u3 << 9u));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
-            // Odd step: kp=3, kn=2, Rn=16384, mn=4, sh=14 -> reads M_odd[8192] (TG!), writes M_even[16384]
-            for (uint k = tid; k < 2048u; k += nthreads) {
-                const uint rn0 = k << 3u;
-                const float p0 = float(M_odd[k]);
-                const float p1 = float(M_odd[k + 2048u]);
-                const float p2 = float(M_odd[k + 4096u]);
-                const float p3 = float(M_odd[k + 6144u]);
-                float bv[8] = {1e38f, 1e38f, 1e38f, 1e38f, 1e38f, 1e38f, 1e38f, 1e38f};
-                uint  uv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-                const float pv[4] = {p0, p1, p2, p3};
-                TF_UNROLL
-                for (uint u = 0u; u < 4u; ++u) {
-                    const float prev = pv[u];
-                    const uint s0 = (u << 14u) | rn0;
-                    TF_UNROLL
-                    for (uint j = 0u; j < 8u; ++j) {
-                        float d = xp - cb_tfq5(s0 + j, lut2048);
-                        float c = prev + wp * (d * d);
-                        if (c < bv[j]) { bv[j] = c; uv[j] = u; }
-                    }
-                }
-                *(device half4*)(M_even + rn0) = half4(
-                    (bv[0] < 1e30f) ? half(min(max(bv[0] - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (bv[1] < 1e30f) ? half(min(max(bv[1] - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (bv[2] < 1e30f) ? half(min(max(bv[2] - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (bv[3] < 1e30f) ? half(min(max(bv[3] - drift, -60000.0f), 60000.0f)) : INF_H
-                );
-                *(device half4*)(M_even + rn0 + 4u) = half4(
-                    (bv[4] < 1e30f) ? half(min(max(bv[4] - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (bv[5] < 1e30f) ? half(min(max(bv[5] - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (bv[6] < 1e30f) ? half(min(max(bv[6] - drift, -60000.0f), 60000.0f)) : INF_H,
-                    (bv[7] < 1e30f) ? half(min(max(bv[7] - drift, -60000.0f), 60000.0f)) : INF_H
-                );
-                bpp[k] = ushort(uv[0] | (uv[1] << 2u) | (uv[2] << 4u) | (uv[3] << 6u) |
-                                (uv[4] << 8u) | (uv[5] << 10u) | (uv[6] << 12u) | (uv[7] << 14u));
-            }
-            threadgroup_barrier(mem_flags::mem_device);
-        }
-    }
-
-    // p=254 was even, so M_odd[8192] in TG SRAM holds final source costs!
-    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
-    float lb = 1e38f; uint ls = 0xFFFFFFFFu;
-    for (uint s = tid; s < 65536u; s += nthreads) {
-        float prev = float(M_odd[s >> 3u]);
-        float d = xp - cb_tfq5(s, lut2048);
-        float c = prev + wp * (d * d);
-        if (c < lb) { lb = c; ls = s; }
-    }
-    uint best_s = tg_reduce_argmin(lb, ls, sm_c, sm_s, sg, lane, n_sg);
-    (void)red_c; (void)red_s;
-
-    if (tid == 0) {
-        uchar syms[256];
-        uint st = best_s;
-        for (int p = 255; p >= 0; --p) {
-            uint kp = (p & 1) ? 3u : 2u;
-            syms[p] = uchar(st & ((1u << kp) - 1u));
-            if (p > 0) {
-                uint r_prev = st >> kp;
-                uint u;
-                if (((p - 1) & 1) == 0) {
-                    // step p-1 was even: 4 x 3-bit packed in ushort
-                    uint pk = uint(bp16_base[ulong(p - 1) * 2048ul + (r_prev >> 2u)]);
-                    u = (pk >> ((r_prev & 3u) * 3u)) & 7u;
-                } else {
-                    // step p-1 was odd: 8 x 2-bit packed in ushort
-                    uint pk = uint(bp16_base[ulong(p - 1) * 2048ul + (r_prev >> 3u)]);
-                    u = (pk >> ((r_prev & 7u) * 2u)) & 3u;
-                }
-                st = (u << (16u - kp)) | r_prev;
-            }
-        }
-        finalize_tile_pack(syms, x, lut2048, words_out, q_out, stats_out, tgid, 2u, 3u, 5u, P.write_q);
-    }
+    threadgroup half4 M1_v[2048];   // 16 KiB
+    threadgroup float s_cost[2048]; //  8 KiB -> 24 KiB total TG SRAM
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    device half* M0 = cost_scratch + ulong(tgid) * 16384ul;
+    tfq5_viterbi_exact_core_metal<2u, 3u, true>(
+        M0, M1, s_cost, s_cost, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
 }
 
-// 3c) Exact 65,536-state Viterbi (general device fallback for rate_x2 == 3 -> 1.5 bpw)
-kernel void tfq5_viterbi_exact_dev(
+// 3.0 bpw (rate_x2 = 6, KE=3, KO=3): M0[8192] + M1[8192] = 32 KiB TG SRAM, 8-way rn, 4-bit packed bp
+kernel void tfq5_viterbi_exact_r6(
     const device float* tiles_in   [[buffer(0)]],
     const device float* h_weights  [[buffer(1)]],
     const device float* drift_in   [[buffer(2)]],
-    constant half* lut2048         [[buffer(3)]],
+    constant float* lut2048_f32    [[buffer(3)]],
     device uchar* bp_buf           [[buffer(4)]],
     device uint* words_out         [[buffer(5)]],
     device float* q_out            [[buffer(6)]],
@@ -853,7 +953,6 @@ kernel void tfq5_viterbi_exact_dev(
     constant Tfq5VitParams& P      [[buffer(8)]],
     device float* red_c            [[buffer(9)]],
     device uint*  red_s            [[buffer(10)]],
-    device half* cost_scratch      [[buffer(11)]],
     uint tgid     [[threadgroup_position_in_grid]],
     uint tid      [[thread_index_in_threadgroup]],
     uint nthreads [[threads_per_threadgroup]],
@@ -861,77 +960,139 @@ kernel void tfq5_viterbi_exact_dev(
     uint lane     [[thread_index_in_simdgroup]]
 ) {
     if (tgid >= P.num_tiles) return;
-    const uint ke = P.k_even, ko = P.k_odd;
-    const ulong bps = ulong(P.bp_stride);
-    const float drift = drift_in[tgid];
-    const half INF_H = as_type<half>(ushort(0x7C00u));
-    const uint n_sg = nthreads >> 5u;
+    threadgroup half4 M0_v[2048]; // 16 KiB
+    threadgroup half4 M1_v[2048]; // 16 KiB -> 32 KiB total TG SRAM
+    threadgroup half* M0 = reinterpret_cast<threadgroup half*>(M0_v);
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    threadgroup float* scratch = reinterpret_cast<threadgroup float*>(M0_v);
+    tfq5_viterbi_exact_sym_tg_metal<3u, false>(
+        M0, M1, scratch, scratch, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
+}
 
-    const device float* x = tiles_in + ulong(tgid) * 256ul;
-    const device float* hw = P.use_hweight ? (h_weights + ulong(tgid) * 256ul) : nullptr;
-    device uchar* bp_base = bp_buf + ulong(tgid) * (255ul * bps);
-    device half* M0 = cost_scratch + ulong(tgid) * (2ul * bps);
-    device half* M1 = M0 + bps;
-    device float* dc = red_c + ulong(tgid) * ulong(n_sg);
-    device uint*  ds = red_s + ulong(tgid) * ulong(n_sg);
+// 3.5 bpw (rate_x2 = 7, KE=3, KO=4): M0[8192] + M1[4096] + s_cost[2048] = 32 KiB TG SRAM, 8-way rn, 4-bit bp
+kernel void tfq5_viterbi_exact_r7(
+    const device float* tiles_in   [[buffer(0)]],
+    const device float* h_weights  [[buffer(1)]],
+    const device float* drift_in   [[buffer(2)]],
+    constant float* lut2048_f32    [[buffer(3)]],
+    device uchar* bp_buf           [[buffer(4)]],
+    device uint* words_out         [[buffer(5)]],
+    device float* q_out            [[buffer(6)]],
+    device float* stats_out        [[buffer(7)]],
+    constant Tfq5VitParams& P      [[buffer(8)]],
+    device float* red_c            [[buffer(9)]],
+    device uint*  red_s            [[buffer(10)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint nthreads [[threads_per_threadgroup]],
+    uint sg       [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= P.num_tiles) return;
+    threadgroup half4 M0_v[2048];   // 16 KiB
+    threadgroup half4 M1_v[1024];   //  8 KiB
+    threadgroup float s_cost[2048]; //  8 KiB -> 32 KiB total TG SRAM
+    threadgroup half* M0 = reinterpret_cast<threadgroup half*>(M0_v);
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    tfq5_viterbi_exact_core_metal<3u, 4u, true>(
+        M0, M1, s_cost, s_cost, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
+}
 
-    const uint r0 = 0x5A5Au & ((1u << (16u - ke)) - 1u);
-    const uint R0 = 65536u >> ke;
-    for (uint r = tid; r < R0; r += nthreads) M0[r] = (r == r0) ? half(0.0f) : INF_H;
-    threadgroup_barrier(mem_flags::mem_device);
+// 4.0 bpw (rate_x2 = 8, KE=4, KO=4): M0[4096] + M1[4096] + s_cost[2048] = 24 KiB TG SRAM, 8-way rn, 4-bit bp
+kernel void tfq5_viterbi_exact_r8(
+    const device float* tiles_in   [[buffer(0)]],
+    const device float* h_weights  [[buffer(1)]],
+    const device float* drift_in   [[buffer(2)]],
+    constant float* lut2048_f32    [[buffer(3)]],
+    device uchar* bp_buf           [[buffer(4)]],
+    device uint* words_out         [[buffer(5)]],
+    device float* q_out            [[buffer(6)]],
+    device float* stats_out        [[buffer(7)]],
+    constant Tfq5VitParams& P      [[buffer(8)]],
+    device float* red_c            [[buffer(9)]],
+    device uint*  red_s            [[buffer(10)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint nthreads [[threads_per_threadgroup]],
+    uint sg       [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= P.num_tiles) return;
+    threadgroup half4 M0_v[1024];   // 8 KiB
+    threadgroup half4 M1_v[1024];   // 8 KiB
+    threadgroup float s_cost[2048]; // 8 KiB -> 24 KiB total TG SRAM
+    threadgroup half* M0 = reinterpret_cast<threadgroup half*>(M0_v);
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    tfq5_viterbi_exact_sym_tg_metal<4u, true>(
+        M0, M1, s_cost, s_cost, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
+}
 
-    bool flip = false;
-    for (uint p = 0u; p < 255u; ++p) {
-        const uint kp = (p & 1u) ? ko : ke;
-        const uint kn = (p & 1u) ? ke : ko;
-        const uint Rn = 65536u >> kn, mn = 1u << kn, sh = 16u - kn;
-        const float xp = x[p], wp = hw ? hw[p] : 1.0f;
-        device half* src = flip ? M1 : M0;
-        device half* dst = flip ? M0 : M1;
-        device uchar* bpp = bp_base + ulong(p) * bps;
+// 4.5 bpw (rate_x2 = 9, KE=4, KO=5): M0[4096] + M1[2048] + s_cost[2048] = 20 KiB TG SRAM, 8-way rn, 8-bit/4-bit bp
+kernel void tfq5_viterbi_exact_r9(
+    const device float* tiles_in   [[buffer(0)]],
+    const device float* h_weights  [[buffer(1)]],
+    const device float* drift_in   [[buffer(2)]],
+    constant float* lut2048_f32    [[buffer(3)]],
+    device uchar* bp_buf           [[buffer(4)]],
+    device uint* words_out         [[buffer(5)]],
+    device float* q_out            [[buffer(6)]],
+    device float* stats_out        [[buffer(7)]],
+    constant Tfq5VitParams& P      [[buffer(8)]],
+    device float* red_c            [[buffer(9)]],
+    device uint*  red_s            [[buffer(10)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint nthreads [[threads_per_threadgroup]],
+    uint sg       [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= P.num_tiles) return;
+    threadgroup half4 M0_v[1024];   // 8 KiB
+    threadgroup half4 M1_v[512];    // 4 KiB
+    threadgroup float s_cost[2048]; // 8 KiB -> 20 KiB total TG SRAM
+    threadgroup half* M0 = reinterpret_cast<threadgroup half*>(M0_v);
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    tfq5_viterbi_exact_core_metal<4u, 5u, true>(
+        M0, M1, s_cost, s_cost, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
+}
 
-        for (uint rn = tid; rn < Rn; rn += nthreads) {
-            float best = 1e38f;
-            uchar best_u = 0;
-            for (uint u = 0u; u < mn; ++u) {
-                uint s = (u << sh) | rn;
-                float prev = float(src[s >> kp]);
-                float d = xp - cb_tfq5(s, lut2048);
-                float c = prev + wp * (d * d);
-                if (c < best) { best = c; best_u = uchar(u); }
-            }
-            dst[rn] = (best < 1e30f) ? half(min(max(best - drift, -60000.0f), 60000.0f)) : INF_H;
-            bpp[rn] = best_u;
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-        flip = !flip;
-    }
-
-    device half* src_last = flip ? M1 : M0;
-    const float xp = x[255], wp = hw ? hw[255] : 1.0f;
-    float lb = 1e38f; uint ls = 0xFFFFFFFFu;
-    for (uint s = tid; s < 65536u; s += nthreads) {
-        float prev = float(src_last[s >> ko]);
-        float d = xp - cb_tfq5(s, lut2048);
-        float c = prev + wp * (d * d);
-        if (c < lb) { lb = c; ls = s; }
-    }
-    uint best_s = dev_reduce_argmin(lb, ls, dc, ds, sg, lane, n_sg);
-
-    if (tid == 0) {
-        uchar syms[256];
-        uint st = best_s;
-        for (int p = 255; p >= 0; --p) {
-            uint kp = (p & 1) ? ko : ke;
-            syms[p] = uchar(st & ((1u << kp) - 1u));
-            if (p > 0) {
-                uint r_prev = st >> kp;
-                uint u = uint(bp_base[ulong(p - 1) * bps + r_prev]);
-                st = (u << (16u - kp)) | r_prev;
-            }
-        }
-        finalize_tile_pack(syms, x, lut2048, words_out, q_out, stats_out, tgid, ke, ko, P.rate_x2, P.write_q);
-    }
+// 5.0 bpw (rate_x2 = 10, KE=5, KO=5): M0[2048] + M1[2048] + s_cost[2048] = 16 KiB TG SRAM, 8-way rn, 8-bit bp
+kernel void tfq5_viterbi_exact_r10(
+    const device float* tiles_in   [[buffer(0)]],
+    const device float* h_weights  [[buffer(1)]],
+    const device float* drift_in   [[buffer(2)]],
+    constant float* lut2048_f32    [[buffer(3)]],
+    device uchar* bp_buf           [[buffer(4)]],
+    device uint* words_out         [[buffer(5)]],
+    device float* q_out            [[buffer(6)]],
+    device float* stats_out        [[buffer(7)]],
+    constant Tfq5VitParams& P      [[buffer(8)]],
+    device float* red_c            [[buffer(9)]],
+    device uint*  red_s            [[buffer(10)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint nthreads [[threads_per_threadgroup]],
+    uint sg       [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= P.num_tiles) return;
+    threadgroup half4 M0_v[512];    // 4 KiB
+    threadgroup half4 M1_v[512];    // 4 KiB
+    threadgroup float s_cost[2048]; // 8 KiB -> 16 KiB total TG SRAM
+    threadgroup half* M0 = reinterpret_cast<threadgroup half*>(M0_v);
+    threadgroup half* M1 = reinterpret_cast<threadgroup half*>(M1_v);
+    tfq5_viterbi_exact_sym_tg_metal<5u, true>(
+        M0, M1, s_cost, s_cost, tiles_in, h_weights, drift_in, lut2048_f32, bp_buf,
+        words_out, q_out, stats_out, P, red_c, red_s, tgid, tid, nthreads, sg, lane
+    );
 }
 
 // 4) Fast Deterministic Top-1024 Beam Search on exact 16-bit trellis (all 8 rates 1.5..5.0 bpw)

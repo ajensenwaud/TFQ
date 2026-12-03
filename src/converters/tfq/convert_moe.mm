@@ -311,11 +311,14 @@ int main(int argc, char** argv) {
         id<MTLComputePipelineState> p_fsc      = mk("tfq5_finalize_scales");
         id<MTLComputePipelineState> p_extract  = mk("tfq5_extract_tiles");
         id<MTLComputePipelineState> p_vit_fast = is_fast ? mk("tfq5_viterbi_beam1024") : nil;
-        id<MTLComputePipelineState> p_vit_tg4k = !is_fast ? mk("tfq5_viterbi_exact_tg4k") : nil;
-        id<MTLComputePipelineState> p_vit_tg8k = !is_fast ? mk("tfq5_viterbi_exact_tg8k") : nil;
-        id<MTLComputePipelineState> p_vit_r4   = !is_fast ? mk("tfq5_viterbi_exact_r4")   : nil;
-        id<MTLComputePipelineState> p_vit_r5   = !is_fast ? mk("tfq5_viterbi_exact_r5")   : nil;
-        id<MTLComputePipelineState> p_vit_dev  = !is_fast ? mk("tfq5_viterbi_exact_dev")  : nil;
+        id<MTLComputePipelineState> p_vit_exact[11] = {};
+        if (!is_fast) {
+            for (uint32_t r2 = 3u; r2 <= 10u; ++r2) {
+                char kname[64];
+                snprintf(kname, sizeof(kname), "tfq5_viterbi_exact_r%u", r2);
+                p_vit_exact[r2] = mk(kname);
+            }
+        }
 
         fs::create_directories(out_dir);
         tfq5::PwV5Tables pwv5{};
@@ -323,15 +326,18 @@ int main(int argc, char** argv) {
         std::string tbl_path = (fs::path(out_dir) / "pw_v5_tables.bin").string();
         if (!tfq5::write_pwv5_file(tbl_path, pwv5)) { fprintf(stderr, "Failed writing %s\n", tbl_path.c_str()); return 1; }
         id<MTLBuffer> b_lut = [dev newBufferWithBytes:pwv5.lut_fp16 length:sizeof(pwv5.lut_fp16) options:MTLResourceStorageModeShared];
+        float lut_f32[2048];
+        for (uint32_t i = 0u; i < 2048u; ++i) lut_f32[i] = tfq5::f16_bits_to_f32(pwv5.lut_fp16[i]);
+        id<MTLBuffer> b_lut_f32 = [dev newBufferWithBytes:lut_f32 length:sizeof(lut_f32) options:MTLResourceStorageModeShared];
 
         const size_t MAX_BLK   = max_elems / 16384ull;
         const size_t MAX_TILES = MAX_BLK * 64ull;
-        // r4 and r5 use packed 4096 B/step backpointers (1.04 MB/tile); tg8k uses 8192 B/step (2.08 MB/tile);
-        // only r3 (1.5 bpw) needs 32768 B/step (8.35 MB/tile).
-        const uint32_t max_bp_stride = (min_r2 >= 4u) ? 8192u : 32768u;
-        const uint32_t max_cost_stride = (min_r2 >= 4u) ? 16384u : 32768u;
+        // Bit-packed backpointers: 4096 B/step for 1.5..3.5 bpw (1.04 MB/tile), 2048 B/step for 4.0..5.0 bpw (0.52 MB/tile).
+        // r3..r5 hold M1 in on-chip TG SRAM and only M0 in b_cost (32768 halfs for 1.5 bpw, 16384 halfs for 2.0/2.5 bpw).
+        const uint32_t max_bp_row_bytes = viterbi_bp_row_bytes(min_r2);
+        const uint32_t max_cost_stride = 65536u >> tfq5::rate_k_even(min_r2);
         const uint32_t max_tw = tfq5::tile_u32_words(max_r2);
-        const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_stride);
+        const size_t max_per_tile_bp = is_fast ? (256ull * 1024ull * sizeof(uint16_t)) : (255ull * (size_t)max_bp_row_bytes);
         const size_t bp_cap_per_worker = std::min<size_t>(1024ull << 20, MAX_TILES * max_per_tile_bp);
         size_t max_vit_tiles = hstore.loaded ? std::min<size_t>(MAX_TILES, (size_t)(max_pad_R / 16u)) : MAX_TILES;
         const uint32_t vit_batch = (uint32_t)std::max<size_t>(1ull, std::min<size_t>(max_vit_tiles, bp_cap_per_worker / max_per_tile_bp));
@@ -358,7 +364,7 @@ int main(int argc, char** argv) {
             ws.b_red_c = [dev newBufferWithLength:(size_t)vit_batch * 32ull * 4ull options:MTLResourceStorageModePrivate];
             ws.b_red_s = [dev newBufferWithLength:(size_t)vit_batch * 32ull * 4ull options:MTLResourceStorageModePrivate];
             ws.b_cost  = need_cost_scratch
-                ? [dev newBufferWithLength:(size_t)vit_batch * 2ull * max_cost_stride * 2ull options:MTLResourceStorageModePrivate]
+                ? [dev newBufferWithLength:(size_t)vit_batch * (size_t)max_cost_stride * 2ull options:MTLResourceStorageModePrivate]
                 : nil;
         }
 
@@ -367,18 +373,13 @@ int main(int argc, char** argv) {
                                      bool use_hw, bool write_q) {
             const uint32_t ke = tfq5::rate_k_even(r2_cur);
             const uint32_t ko = tfq5::rate_k_odd(r2_cur);
-            const uint32_t bp_stride = 65536u >> ke;
-            id<MTLComputePipelineState> pso = is_fast
-                ? p_vit_fast
-                : ((ke >= 4u) ? p_vit_tg4k
-                   : ((ke == 3u) ? p_vit_tg8k
-                      : ((r2_cur == 4u) ? p_vit_r4
-                         : ((r2_cur == 5u) ? p_vit_r5 : p_vit_dev))));
-            uint32_t tpg = is_fast ? 256u : ((ke >= 3u) ? 512u : 1024u);
+            const uint32_t bp_row_bytes = viterbi_bp_row_bytes(r2_cur);
+            id<MTLComputePipelineState> pso = is_fast ? p_vit_fast : p_vit_exact[r2_cur];
+            uint32_t tpg = 256u;
             if (tpg > (uint32_t)[pso maxTotalThreadsPerThreadgroup]) {
                 tpg = (uint32_t)[pso maxTotalThreadsPerThreadgroup] & ~31u;
             }
-            Tfq5VitParams vp{n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_stride, 0u};
+            Tfq5VitParams vp{n_tiles, ke, ko, r2_cur, use_hw ? 1u : 0u, write_q ? 1u : 0u, bp_row_bytes, 0u};
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [ws.q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -386,7 +387,7 @@ int main(int argc, char** argv) {
                 [enc setBuffer:ws.b_tiles offset:(size_t)tile_off_elems * 4ull atIndex:0];
                 [enc setBuffer:ws.b_hw    offset:(size_t)hw_off_elems * 4ull atIndex:1];
                 [enc setBuffer:ws.b_drift offset:(size_t)drift_off * 4ull atIndex:2];
-                [enc setBuffer:b_lut      offset:0 atIndex:3];
+                [enc setBuffer:(is_fast ? b_lut : b_lut_f32) offset:0 atIndex:3];
                 [enc setBuffer:ws.b_bp    offset:0 atIndex:4];
                 [enc setBuffer:ws.b_wout  offset:0 atIndex:5];
                 [enc setBuffer:ws.b_qout  offset:0 atIndex:6];
