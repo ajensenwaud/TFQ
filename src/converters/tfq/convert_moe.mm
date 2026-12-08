@@ -1169,6 +1169,10 @@ int main(int argc, char** argv) {
                 ranks = trace_ranks[d.layer_idx];
             } else {
                 ranks = rank_moe_experts_datafree(cache, d, &used_router);
+                if (mode != "uniform" && mode != "global-moe" && !used_router) {
+                    fprintf(stderr, "Warning: L%02d no router weight matched %s.{gate.weight,gate_kernel}; using weight-energy fallback ranking (pass --trace for routing-guided heat tiers)\n",
+                            d.layer_idx, d.prefix.c_str());
+                }
             }
 
             const int n_exp_run = (max_experts > 0 && max_experts < d.n_experts) ? max_experts : d.n_experts;
@@ -1181,7 +1185,7 @@ int main(int argc, char** argv) {
                 std::vector<float> dummy;
                 if (n_exp_run > 0) {
                     if (stage != "down") {
-                        unpack_moe_expert_proj_to_f32(cache, d, 0, 0, pad_I, pad_H, fp8_lut, dummy);
+                        if (d.has_gate) unpack_moe_expert_proj_to_f32(cache, d, 0, 0, pad_I, pad_H, fp8_lut, dummy);
                         unpack_moe_expert_proj_to_f32(cache, d, 0, 1, pad_I, pad_H, fp8_lut, dummy);
                     }
                     if (stage != "gu") {

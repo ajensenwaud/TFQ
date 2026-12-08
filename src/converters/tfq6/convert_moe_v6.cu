@@ -1104,7 +1104,13 @@ int main(int argc, char** argv) {
         bool used_router = false;
         std::vector<int> ranks;
         if (trace_ranks.count(d.layer_idx)) ranks = trace_ranks[d.layer_idx];
-        else ranks = rank_moe_experts_datafree(cache, d, &used_router);
+        else {
+            ranks = rank_moe_experts_datafree(cache, d, &used_router);
+            if (mode != "uniform" && mode != "global-moe" && !used_router) {
+                fprintf(stderr, "Warning: L%02d no router weight matched %s.{gate.weight,gate_kernel}; using weight-energy fallback ranking (pass --trace for routing-guided heat tiers)\n",
+                        d.layer_idx, d.prefix.c_str());
+            }
+        }
 
         const int n_exp_run = (max_experts > 0 && max_experts < d.n_experts) ? max_experts : d.n_experts;
         const uint32_t pad_H = ((d.H + 127u) / 128u) * 128u;

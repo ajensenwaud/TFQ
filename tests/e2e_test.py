@@ -349,22 +349,27 @@ def test_cli_ernie(tfq3_cli: str, tmp: str) -> None:
             f.write("#!/bin/sh\nexit 0\n")
         os.chmod(p, 0o755)
     env = dict(os.environ, TFQ3_LIB_DIR=lib)
-    # TFQ (`tfq`): the MoE converter, uniform unless a routing trace ranks the experts
+    # TFQ (`tfq`): the MoE converter, using data-free dual-gate router ranking (heat43525) by default
     tfq_cli = os.path.join(os.path.dirname(tfq3_cli), "tfq")
     for args in ([], ["--family", "ernie"]):
         out = run([tfq_cli, src, *args, "--dry-run"], env=env).stdout
-        assert "family:   moe" in out and "tfq5-moe-convert" in out and "--bits 2.5 --mode uniform" in out, out
+        assert "family:   moe" in out and "tfq5-moe-convert" in out and "--bits 2.5 --mode heat43525" in out, out
     assert "--bits 4.0 --mode uniform" in run([tfq_cli, src, "--tier", "pro", "--dry-run"], env=env).stdout
     err = run([tfq_cli, src, "--family", "ernie", "--profile", "3b", "--dry-run"], expect_ok=False, env=env).stderr
     assert "TFQ3 width" in err, err
-    err = run([tfq_cli, src, "--moe-mode", "heat43525", "--dry-run"], expect_ok=False, env=env).stderr
-    assert "needs --trace" in err, err
+    out = run([tfq_cli, src, "--moe-mode", "heat43525", "--dry-run"], env=env).stdout
+    assert "--mode heat43525" in out, out
     trace = os.path.join(tmp, "ernie_trace.txt")
     out = run([tfq_cli, src, "--moe-mode", "heat43525", "--trace", trace, "--dry-run"], env=env).stdout
     assert "--mode heat43525" in out and "--trace" in out, out
     if platform.system() == "Darwin":
         run([tfq3_cli, src, "--dry-run"], expect_ok=False, env=env)
-        print("PASS CLI ERNIE (refused on Metal)")
+        cfg["quantization_config"] = {"quant_method": "fp8", "expert_dtype": "mxfp4"}
+        with open(os.path.join(src, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        err = run([tfq_cli, src, "--dry-run"], expect_ok=False, env=env).stderr
+        assert "needs the BF16 checkpoint" in err, err
+        print("PASS CLI ERNIE (TFQ MoE route + BF16-only guard; tfq3 refused on Metal)")
         return
     out = run([tfq3_cli, src, "--dry-run"], env=env).stdout
     assert "family:   ernie" in out and "--layers 1 42 --bits 4" in out, out
@@ -378,7 +383,7 @@ def test_cli_ernie(tfq3_cli: str, tmp: str) -> None:
     run([tfq3_cli, src, "--dry-run"], expect_ok=False, env=env)
     err = run([tfq_cli, src, "--dry-run"], expect_ok=False, env=env).stderr
     assert "needs the BF16 checkpoint" in err, err
-    print("PASS CLI ERNIE (detection, --profile widths, TFQ MoE route, BF16-only, --bits and heat-without-trace refusals)")
+    print("PASS CLI ERNIE (detection, --profile widths, TFQ MoE route, BF16-only and --bits refusals)")
 
 
 def test_cli_glm_bf16(tfq3_cli: str, tmp: str) -> None:
@@ -753,6 +758,130 @@ def test_moe_datafree_ranking(tmp: str) -> None:
     run([cxx, "-O2", "-std=c++17", "-Wall", "-Wextra", "-Werror", src, "-o", exe])
     out = run([exe])
     print(out.stdout.strip())
+
+
+def test_moe_v5_v6_ernie_rank_and_dtype_guard(tmp: str) -> None:
+    """Verify issue #30 fixes in both TFQ5 and TFQ6 MoE host utilities:
+    1) latent-MoE router wider than experts ([E, 2H], gate.weight + gate.weight_1 + e_score_correction_bias)
+    2) router-less weight-energy fallback (never silent index order)
+    3) unsupported dtype (e.g. ERNIE I8 MXFP4) exits non-zero instead of reading zeros."""
+    cxx = "clang++" if platform.system() == "Darwin" else "g++"
+    E, LAT, HID, I = 8, 128, 256, 128
+    router_norms = [1.0, 1.0, 4.0, 1.0, 1.0, 8.0, 1.0, 1.0]
+
+    def bf16_bytes(arr: np.ndarray) -> bytes:
+        u32 = arr.astype(np.float32).view(np.uint32)
+        return (u32 >> 16).astype("<u2").tobytes()
+
+    def write_st(path: str, items: list) -> None:
+        header, off, blobs = {}, 0, []
+        for name, dt, shape, data in items:
+            header[name] = {"dtype": dt, "shape": list(shape), "data_offsets": [off, off + len(data)]}
+            off += len(data)
+            blobs.append(data)
+        hb = json.dumps(header).encode("utf-8")
+        hb += b" " * (-len(hb) % 8)
+        with open(path, "wb") as f:
+            f.write(struct.pack("<Q", len(hb)) + hb + b"".join(blobs))
+
+    pfx = "model.layers.1.block_sparse_moe"
+    exp_bf16 = []
+    exp_i8 = []
+    for e in range(E):
+        s = 0.01 * (e + 1)
+        for pnm, (r, c) in (("w1", (I, LAT)), ("w3", (I, LAT)), ("w2", (LAT, I))):
+            mat = np.full((r, c), s, dtype=np.float32)
+            mat[:, 1::2] = -s
+            exp_bf16.append((f"{pfx}.experts.{e}.{pnm}.weight", "BF16", (r, c), bf16_bytes(mat)))
+            exp_i8.append((f"{pfx}.experts.{e}.{pnm}.weight", "I8", (r, c // 2), bytes([0x27]) * (r * (c // 2))))
+            exp_i8.append((f"{pfx}.experts.{e}.{pnm}.weight_scale_inv", "F8_E8M0", (r, c // 32), bytes([127]) * (r * (c // 32))))
+
+    g0 = np.stack([np.full(HID, router_norms[e] / (HID ** 0.5), dtype=np.float32) for e in range(E)])
+    g1 = np.full((E, HID), 1.0 / (HID ** 0.5), dtype=np.float32)
+    bias_zero = np.zeros(E, dtype=np.float32)
+    bias_e4 = np.array([0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    g_eq = np.full((E, HID), 1.0 / (HID ** 0.5), dtype=np.float32)
+
+    cases = {
+        "ernie_bf16": exp_bf16 + [
+            (f"{pfx}.gate.weight", "BF16", (E, HID), bf16_bytes(g0)),
+            (f"{pfx}.gate.weight_1", "BF16", (E, HID), bf16_bytes(g1)),
+            (f"{pfx}.e_score_correction_bias", "F32", (E,), bias_zero.astype("<f4").tobytes()),
+        ],
+        "ernie_bias": exp_bf16 + [
+            (f"{pfx}.gate.weight", "BF16", (E, HID), bf16_bytes(g_eq)),
+            (f"{pfx}.e_score_correction_bias", "F32", (E,), bias_e4.astype("<f4").tobytes()),
+        ],
+        "no_router": exp_bf16,
+        "ernie_i8": exp_i8 + [
+            (f"{pfx}.gate.weight", "BF16", (E, HID), bf16_bytes(g0)),
+            (f"{pfx}.e_score_correction_bias", "F32", (E,), bias_zero.astype("<f4").tobytes()),
+        ],
+    }
+    base_dir = os.path.join(tmp, "ernie_issue30")
+    for cname, items in cases.items():
+        cdir = os.path.join(base_dir, cname)
+        os.makedirs(cdir, exist_ok=True)
+        write_st(os.path.join(cdir, "model.safetensors"), items)
+        with open(os.path.join(cdir, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"model_type": "ernie5_5_moe"}, f)
+
+    for tag, hdr_rel, ns, inc_dir in (
+        ("tfq5", "src/converters/tfq/tfq5_moe_common.hpp", "tfq5_moe", "src/converters/tfq"),
+        ("tfq6", "src/converters/tfq6/tfq6_moe_common.hpp", "tfq6_moe", "src/converters/tfq6"),
+    ):
+        probe_cpp = os.path.join(tmp, f"probe_{tag}_issue30.cpp")
+        probe_exe = os.path.join(tmp, f"probe_{tag}_issue30")
+        hdr_abs = os.path.join(REPO_ROOT, hdr_rel)
+        with open(probe_cpp, "w", encoding="utf-8") as f:
+            f.write(
+                f'#include "{hdr_abs}"\n'
+                '#include <cassert>\n'
+                '#include <cmath>\n'
+                '#include <cstdio>\n'
+                '#include <cstring>\n'
+                f'using namespace {ns};\n'
+                'int main(int argc, char** argv) {\n'
+                '    if (argc < 3) return 2;\n'
+                '    MoeShardCache cache;\n'
+                '    cache.init(argv[2]);\n'
+                '    auto layers = discover_moe_layers(cache);\n'
+                '    assert(layers.size() == 1 && layers[0] == 1);\n'
+                '    MoeLayerDesc d;\n'
+                '    assert(detect_moe_layer(cache, 1, d));\n'
+                '    bool used_router = false;\n'
+                '    auto ranks = rank_moe_experts_datafree(cache, d, &used_router);\n'
+                '    if (std::strcmp(argv[1], "ernie_bf16") == 0) {\n'
+                '        assert(used_router);\n'
+                '        assert(ranks[5] == 0 && ranks[2] == 1);\n'
+                '        float lut[256]; build_fp8_e4m3_lut(lut);\n'
+                '        std::vector<float> w;\n'
+                '        unpack_moe_expert_proj_to_f32(cache, d, 0, 0, 128, 128, lut, w);\n'
+                '        float amax = 0.0f; for (float v : w) amax = std::max(amax, std::fabs(v));\n'
+                '        assert(amax > 0.005f);\n'
+                '    } else if (std::strcmp(argv[1], "ernie_bias") == 0) {\n'
+                '        assert(used_router);\n'
+                '        assert(ranks[4] == 0);\n'
+                '    } else if (std::strcmp(argv[1], "no_router") == 0) {\n'
+                '        assert(!used_router);\n'
+                '        assert(ranks[7] == 0 && ranks[0] == 7);\n'
+                '    } else if (std::strcmp(argv[1], "ernie_i8") == 0) {\n'
+                '        assert(used_router);\n'
+                '        float lut[256]; build_fp8_e4m3_lut(lut);\n'
+                '        std::vector<float> w;\n'
+                '        unpack_moe_expert_proj_to_f32(cache, d, 0, 0, 128, 128, lut, w);\n'
+                '        return 0;\n'
+                '    }\n'
+                '    return 0;\n'
+                '}\n'
+            )
+        run([cxx, "-O2", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+             "-I", os.path.join(REPO_ROOT, inc_dir), probe_cpp, "-o", probe_exe])
+        for cname in ("ernie_bf16", "ernie_bias", "no_router"):
+            run([probe_exe, cname, os.path.join(base_dir, cname)])
+        res_i8 = run([probe_exe, "ernie_i8", os.path.join(base_dir, "ernie_i8")], expect_ok=False)
+        assert "unsupported tensor dtype 'I8'" in res_i8.stderr, res_i8.stderr
+    print("PASS TFQ5+TFQ6 MoE latent-router ranking, weight-energy fallback, and I8 dtype refusal")
 
 
 def test_planner_shape_whitespace(tmp: str) -> None:
@@ -1452,6 +1581,7 @@ def main() -> None:
         refs = write_synthetic_model(model_dir)
         test_canonical_tables(tmp)
         test_moe_datafree_ranking(tmp)
+        test_moe_v5_v6_ernie_rank_and_dtype_guard(tmp)
         test_flashnext_mlx_vlm_0712(tmp)
         test_planner_shape_whitespace(tmp)
         test_planner_fp8_scales(tmp)

@@ -77,12 +77,35 @@ static inline float e8m0_to_f32(uint8_t sb) {
     return f;
 }
 
+static inline bool is_scalar_f32_dtype(const std::string& dtype) {
+    return dtype == "F32" || dtype == "BF16" || dtype == "F16" || dtype == "F64";
+}
+
+static inline size_t scalar_dtype_bytes(const std::string& dtype) {
+    if (dtype == "F32") return 4u;
+    if (dtype == "BF16" || dtype == "F16") return 2u;
+    if (dtype == "F64") return 8u;
+    return 0u;
+}
+
+static inline void require_scalar_f32_dtype(const std::string& dtype, const std::string& ctx) {
+    if (!is_scalar_f32_dtype(dtype)) {
+        fprintf(stderr,
+                "Error: unsupported tensor dtype '%s' for '%s' "
+                "(expected F32/BF16/F16/F64, or a supported quantized format such as FP8/NVFP4/MXFP8/MXFP4/MLX-Q8).\n"
+                "       If converting a pre-quantized checkpoint (e.g. ERNIE-5.5-Flash I8 MXFP4), use the BF16 checkpoint instead.\n",
+                dtype.c_str(), ctx.c_str());
+        std::exit(1);
+    }
+}
+
 static inline float read_scalar_f32(const uint8_t* ptr, const std::string& dtype, size_t idx) {
     if (dtype == "F32")  return reinterpret_cast<const float*>(ptr)[idx];
     if (dtype == "BF16") return bf16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
     if (dtype == "F16")  return tfq6::f16_bits_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
     if (dtype == "F64")  return (float)reinterpret_cast<const double*>(ptr)[idx];
-    return 0.0f;
+    fprintf(stderr, "Error: unsupported scalar tensor dtype '%s' in read_scalar_f32\n", dtype.c_str());
+    std::exit(1);
 }
 
 struct TensorInfo {
@@ -492,6 +515,7 @@ static inline void unpack_2d_tensor_to_f32(
         if (cache.has_tensor(sc_inv_nm)) {
             TensorInfo si;
             const uint8_t* sp = cache.get_tensor(sc_inv_nm, &si);
+            require_scalar_f32_dtype(si.dtype, sc_inv_nm);
             uint32_t sc_r = (si.shape.size() >= 1) ? (uint32_t)si.shape[0] : 1u;
             uint32_t sc_c = (si.shape.size() >= 2) ? (uint32_t)si.shape[1] : 1u;
             uint32_t br_sz = std::max(1u, (orig_R + sc_r - 1u) / sc_r);
@@ -553,6 +577,12 @@ static inline void unpack_2d_tensor_to_f32(
         return;
     }
 
+    require_scalar_f32_dtype(ti.dtype, base_no_weight + ".weight");
+    if (ti.shape.size() != 2 || ti.shape[0] != (int64_t)orig_R || ti.shape[1] != (int64_t)orig_C) {
+        fprintf(stderr, "Error: unexpected shape for '%s.weight' (dtype=%s, expected [%u, %u])\n",
+                base_no_weight.c_str(), ti.dtype.c_str(), orig_R, orig_C);
+        std::exit(1);
+    }
     if (ti.dtype == "BF16") {
         const uint16_t* src16 = reinterpret_cast<const uint16_t*>(ptr);
         for (uint32_t r = 0; r < orig_R; ++r) {
@@ -633,7 +663,8 @@ static inline void unpack_moe_expert_proj_to_f32(
             }
             return;
         }
-        size_t esz = (tw.dtype == "F32") ? 4u : ((tw.dtype == "F64") ? 8u : 2u);
+        require_scalar_f32_dtype(tw.dtype, stem + "_weight");
+        size_t esz = scalar_dtype_bytes(tw.dtype);
         const uint8_t* w_e = w_all + (size_t)e * total_src_rows * orig_C * esz;
         for (uint32_t r = 0; r < orig_R; ++r) {
             uint32_t sr = row0 + r * row_step;
@@ -715,7 +746,8 @@ static inline void unpack_moe_expert_proj_to_f32(
             }
             return;
         }
-        size_t esz = (tw.dtype == "F32") ? 4u : ((tw.dtype == "F64") ? 8u : 2u);
+        require_scalar_f32_dtype(tw.dtype, stem + ".weight");
+        size_t esz = scalar_dtype_bytes(tw.dtype);
         const uint8_t* w_e = w_all + (size_t)e * orig_R * orig_C * esz;
         for (uint32_t r = 0; r < orig_R; ++r) {
             float* dst = &out[(size_t)r * pad_C];
@@ -745,7 +777,8 @@ static inline void unpack_moe_expert_proj_to_f32(
             }
             return;
         }
-        size_t esz = (tw.dtype == "F32") ? 4u : ((tw.dtype == "F64") ? 8u : 2u);
+        require_scalar_f32_dtype(tw.dtype, nm);
+        size_t esz = scalar_dtype_bytes(tw.dtype);
         const uint8_t* w_e = w_all + (size_t)e * orig_R * orig_C * esz;
         const bool is_transposed = (tw.shape.size() == 3 && tw.shape[1] == (int64_t)orig_C && tw.shape[2] == (int64_t)orig_R);
         if (tw.dtype == "BF16") {
@@ -822,6 +855,195 @@ static inline std::map<int, std::vector<int>> load_moe_trace_ranks(const std::st
     return ranks;
 }
 
+static inline double sample_scalar_rms_f32(const uint8_t* ptr, const std::string& dtype, size_t count) {
+    if (!ptr || count == 0 || !is_scalar_f32_dtype(dtype)) return 0.0;
+    const size_t step = (count > 4096u) ? (count / 4096u) : 1u;
+    double ss = 0.0;
+    size_t n = 0;
+    for (size_t i = 0; i < count; i += step) {
+        double v = (double)read_scalar_f32(ptr, dtype, i);
+        ss += v * v;
+        ++n;
+    }
+    return (n > 0) ? std::sqrt(ss / (double)n) : 0.0;
+}
+
+static inline double sample_e8m0_rms_f32(const uint8_t* ptr, size_t count) {
+    if (!ptr || count == 0) return 0.0;
+    const size_t step = (count > 4096u) ? (count / 4096u) : 1u;
+    double ss = 0.0;
+    size_t n = 0;
+    for (size_t i = 0; i < count; i += step) {
+        double v = (double)e8m0_to_f32(ptr[i]);
+        ss += v * v;
+        ++n;
+    }
+    return (n > 0) ? std::sqrt(ss / (double)n) : 0.0;
+}
+
+static inline void compute_moe_weight_energy_fallback(
+    MoeShardCache& cache, const MoeLayerDesc& d, std::vector<double>& scores
+) {
+    const int n_exp = d.n_experts;
+    scores.assign(n_exp, 0.0);
+    if (n_exp <= 0) return;
+
+    if (d.arch == MoeArch::INKLING2) {
+        if (d.fmt_tag == "NVFP4") {
+            for (const char* st : {"w13", "w2"}) {
+                std::string anm = d.prefix + ".experts." + st + "_weight_amax";
+                if (!cache.has_tensor(anm)) continue;
+                TensorInfo ta;
+                const uint8_t* ap = cache.get_tensor(anm, &ta);
+                if (is_scalar_f32_dtype(ta.dtype) && ta.shape.size() >= 1 && ta.shape[0] >= (int64_t)n_exp) {
+                    for (int e = 0; e < n_exp; ++e) scores[e] += std::fabs((double)read_scalar_f32(ap, ta.dtype, (size_t)e));
+                }
+            }
+            return;
+        }
+        if (d.fmt_tag == "MXFP8") {
+            std::string snm = d.prefix + ".experts.w2_weight_scale";
+            if (cache.has_tensor(snm)) {
+                TensorInfo ts;
+                const uint8_t* sp = cache.get_tensor(snm, &ts);
+                const size_t per_e = (size_t)d.H * (size_t)(d.I >> 5);
+                if (ts.len >= (uint64_t)n_exp * per_e) {
+                    for (int e = 0; e < n_exp; ++e) scores[e] = sample_e8m0_rms_f32(sp + (size_t)e * per_e, per_e);
+                }
+            }
+            return;
+        }
+        std::string wnm = d.prefix + ".experts.w2_weight";
+        if (cache.has_tensor(wnm)) {
+            TensorInfo tw;
+            const uint8_t* wp = cache.get_tensor(wnm, &tw);
+            size_t esz = scalar_dtype_bytes(tw.dtype);
+            const size_t per_e = (size_t)d.H * (size_t)d.I;
+            if (esz > 0 && tw.len >= (uint64_t)n_exp * per_e * esz) {
+                for (int e = 0; e < n_exp; ++e) {
+                    scores[e] = sample_scalar_rms_f32(wp + (size_t)e * per_e * esz, tw.dtype, per_e);
+                }
+            }
+        }
+        return;
+    }
+
+    if (d.arch == MoeArch::STACKED_3D) {
+        static const char* kP[3] = {"gate_proj", "up_proj", "down_proj"};
+        for (int p = 0; p < 3; ++p) {
+            std::string stem = d.prefix + "." + d.stack_sub + "." + kP[p];
+            if (d.fmt_tag == "NVFP4" && cache.has_tensor(stem + ".weight_amax")) {
+                TensorInfo ta;
+                const uint8_t* ap = cache.get_tensor(stem + ".weight_amax", &ta);
+                if (is_scalar_f32_dtype(ta.dtype) && ta.shape.size() >= 1 && ta.shape[0] >= (int64_t)n_exp) {
+                    for (int e = 0; e < n_exp; ++e) scores[e] += std::fabs((double)read_scalar_f32(ap, ta.dtype, (size_t)e));
+                }
+                continue;
+            }
+            if (d.fmt_tag == "FP8" && cache.has_tensor(stem + ".weight_scale_inv")) {
+                TensorInfo ts;
+                const uint8_t* sp = cache.get_tensor(stem + ".weight_scale_inv", &ts);
+                size_t esz = scalar_dtype_bytes(ts.dtype);
+                if (esz > 0 && ts.shape.size() == 3 && ts.shape[0] == (int64_t)n_exp) {
+                    size_t per_e = (size_t)ts.shape[1] * (size_t)ts.shape[2];
+                    for (int e = 0; e < n_exp; ++e) {
+                        scores[e] += sample_scalar_rms_f32(sp + (size_t)e * per_e * esz, ts.dtype, per_e);
+                    }
+                }
+                continue;
+            }
+            if (d.fmt_tag == "MLX-Q8" && cache.has_tensor(stem + ".scales")) {
+                TensorInfo ts;
+                const uint8_t* sp = cache.get_tensor(stem + ".scales", &ts);
+                size_t esz = scalar_dtype_bytes(ts.dtype);
+                if (esz > 0 && ts.shape.size() == 3 && ts.shape[0] == (int64_t)n_exp) {
+                    size_t per_e = (size_t)ts.shape[1] * (size_t)ts.shape[2];
+                    for (int e = 0; e < n_exp; ++e) {
+                        scores[e] += sample_scalar_rms_f32(sp + (size_t)e * per_e * esz, ts.dtype, per_e);
+                    }
+                }
+                continue;
+            }
+            if (cache.has_tensor(stem + ".weight")) {
+                TensorInfo tw;
+                const uint8_t* wp = cache.get_tensor(stem + ".weight", &tw);
+                size_t esz = scalar_dtype_bytes(tw.dtype);
+                if (esz > 0 && tw.shape.size() == 3 && tw.shape[0] == (int64_t)n_exp) {
+                    size_t per_e = (size_t)tw.shape[1] * (size_t)tw.shape[2];
+                    for (int e = 0; e < n_exp; ++e) {
+                        scores[e] += sample_scalar_rms_f32(wp + (size_t)e * per_e * esz, tw.dtype, per_e);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (d.arch == MoeArch::ERGO) {
+        std::string nm = d.prefix + ".down_proj";
+        if (d.fmt_tag == "MXFP4" && cache.has_tensor(nm + "_scale")) {
+            TensorInfo ts;
+            const uint8_t* sp = cache.get_tensor(nm + "_scale", &ts);
+            const size_t per_e = (size_t)d.H * (size_t)(d.I >> 5);
+            if (ts.len >= (uint64_t)n_exp * per_e) {
+                for (int e = 0; e < n_exp; ++e) scores[e] = sample_e8m0_rms_f32(sp + (size_t)e * per_e, per_e);
+            }
+            return;
+        }
+        if (cache.has_tensor(nm)) {
+            TensorInfo tw;
+            const uint8_t* wp = cache.get_tensor(nm, &tw);
+            size_t esz = scalar_dtype_bytes(tw.dtype);
+            const size_t per_e = (size_t)d.H * (size_t)d.I;
+            if (esz > 0 && tw.len >= (uint64_t)n_exp * per_e * esz) {
+                for (int e = 0; e < n_exp; ++e) {
+                    scores[e] = sample_scalar_rms_f32(wp + (size_t)e * per_e * esz, tw.dtype, per_e);
+                }
+            }
+        }
+        return;
+    }
+
+    // PER_EXPERT 2D (GLM / ERNIE / Mixtral / DeepSeek)
+    const std::string projs[3] = {d.proj_g, d.proj_u, d.proj_d};
+    for (int e = 0; e < n_exp; ++e) {
+        double acc = 0.0;
+        for (int p = 0; p < 3; ++p) {
+            char base[256];
+            snprintf(base, sizeof(base), "%s.experts.%d.%s", d.prefix.c_str(), e, projs[p].c_str());
+            std::string sc_inv = std::string(base) + ".weight_scale_inv";
+            std::string amax_nm = std::string(base) + ".weight_amax";
+            std::string w_nm = std::string(base) + ".weight";
+            if (cache.has_tensor(amax_nm)) {
+                TensorInfo ta;
+                const uint8_t* ap = cache.get_tensor(amax_nm, &ta);
+                if (is_scalar_f32_dtype(ta.dtype) && ta.len >= scalar_dtype_bytes(ta.dtype)) {
+                    acc += std::fabs((double)read_scalar_f32(ap, ta.dtype, 0));
+                    continue;
+                }
+            }
+            if (cache.has_tensor(sc_inv)) {
+                TensorInfo ts;
+                const uint8_t* sp = cache.get_tensor(sc_inv, &ts);
+                size_t esz = scalar_dtype_bytes(ts.dtype);
+                if (esz > 0 && ts.len >= esz) {
+                    acc += sample_scalar_rms_f32(sp, ts.dtype, (size_t)(ts.len / esz));
+                    continue;
+                }
+            }
+            if (cache.has_tensor(w_nm)) {
+                TensorInfo tw;
+                const uint8_t* wp = cache.get_tensor(w_nm, &tw);
+                size_t esz = scalar_dtype_bytes(tw.dtype);
+                if (esz > 0 && tw.len >= esz) {
+                    acc += sample_scalar_rms_f32(wp, tw.dtype, (size_t)(tw.len / esz));
+                }
+            }
+        }
+        scores[e] = acc;
+    }
+}
+
 static inline std::vector<int> rank_moe_experts_datafree(
     MoeShardCache& cache, const MoeLayerDesc& d, bool* used_router = nullptr
 ) {
@@ -829,49 +1051,87 @@ static inline std::vector<int> rank_moe_experts_datafree(
     std::vector<double> scores(n_exp, 0.0);
     bool has_r = false;
 
-    std::string gw_name = d.prefix + ".gate.weight";
-    std::string gb_name = d.prefix + ".gate.bias";
-    if (!cache.has_tensor(gw_name) && cache.has_tensor(d.prefix + ".gate_kernel")) {
-        gw_name = d.prefix + ".gate_kernel";
-        gb_name = d.prefix + ".router_bias";
-    }
-    if (cache.has_tensor(gw_name)) {
+    auto add_router_norms = [&](const std::string& tname, bool prefer_transposed) -> bool {
+        if (!cache.has_tensor(tname)) return false;
         TensorInfo ti;
-        const uint8_t* p = cache.get_tensor(gw_name, &ti);
-        if (ti.shape.size() == 2 && ti.shape[0] == n_exp && ti.shape[1] == (int64_t)d.H) {
-            has_r = true;
+        const uint8_t* p = cache.get_tensor(tname, &ti);
+        if (ti.shape.size() != 2 || !is_scalar_f32_dtype(ti.dtype)) return false;
+        const int64_t r0 = ti.shape[0];
+        const int64_t r1 = ti.shape[1];
+        const bool use_col =
+            (prefer_transposed && r0 > 0 && r1 == (int64_t)n_exp) ||
+            (!prefer_transposed && r0 != (int64_t)n_exp && r0 > 0 && r1 == (int64_t)n_exp);
+        if (!use_col && r0 == (int64_t)n_exp && r1 > 0) {
+            const size_t r_in = (size_t)r1;
             for (int e = 0; e < n_exp; ++e) {
                 double ss = 0.0;
-                for (uint32_t c = 0; c < d.H; ++c) {
-                    double v = (double)read_scalar_f32(p, ti.dtype, (size_t)e * d.H + c);
+                for (size_t c = 0; c < r_in; ++c) {
+                    double v = (double)read_scalar_f32(p, ti.dtype, (size_t)e * r_in + c);
                     ss += v * v;
                 }
-                scores[e] = std::sqrt(ss);
+                scores[e] += std::sqrt(ss);
             }
-        } else if (ti.shape.size() == 2 && ti.shape[0] == (int64_t)d.H && ti.shape[1] == n_exp) {
-            has_r = true;
+            return true;
+        }
+        if (use_col) {
+            const size_t r_in = (size_t)r0;
             std::vector<double> ss(n_exp, 0.0);
-            for (uint32_t c = 0; c < d.H; ++c) {
+            for (size_t c = 0; c < r_in; ++c) {
                 for (int e = 0; e < n_exp; ++e) {
-                    double v = (double)read_scalar_f32(p, ti.dtype, (size_t)c * n_exp + e);
+                    double v = (double)read_scalar_f32(p, ti.dtype, c * (size_t)n_exp + (size_t)e);
                     ss[e] += v * v;
                 }
             }
-            for (int e = 0; e < n_exp; ++e) scores[e] = std::sqrt(ss[e]);
+            for (int e = 0; e < n_exp; ++e) scores[e] += std::sqrt(ss[e]);
+            return true;
+        }
+        return false;
+    };
+
+    std::string gw_name = d.prefix + ".gate.weight";
+    std::string gb_name = d.prefix + ".gate.bias";
+    bool is_gate_kernel = false;
+    if (!cache.has_tensor(gw_name) && cache.has_tensor(d.prefix + ".gate_kernel")) {
+        gw_name = d.prefix + ".gate_kernel";
+        gb_name = d.prefix + ".router_bias";
+        is_gate_kernel = true;
+    }
+    if (add_router_norms(gw_name, is_gate_kernel)) {
+        has_r = true;
+        if (!is_gate_kernel && cache.has_tensor(d.prefix + ".gate.weight_1")) {
+            add_router_norms(d.prefix + ".gate.weight_1", false);
         }
     }
-    if (cache.has_tensor(gb_name)) {
+
+    const std::string bias_candidates[3] = {
+        gb_name,
+        d.prefix + ".e_score_correction_bias",
+        d.prefix + ".gate.e_score_correction_bias",
+    };
+    for (int bi = 0; bi < 3; ++bi) {
+        const std::string& bnm = bias_candidates[bi];
+        if (!cache.has_tensor(bnm)) continue;
         TensorInfo ti;
-        const uint8_t* p = cache.get_tensor(gb_name, &ti);
-        if (ti.shape.size() == 1 && ti.shape[0] == n_exp) {
-            double s_mean = 0.0;
-            for (int e = 0; e < n_exp; ++e) s_mean += scores[e];
-            s_mean = std::max(s_mean / std::max(n_exp, 1), 1e-6);
-            for (int e = 0; e < n_exp; ++e) {
-                double bval = (double)read_scalar_f32(p, ti.dtype, (size_t)e);
-                scores[e] = scores[e] / s_mean + 0.5 * bval;
+        const uint8_t* p = cache.get_tensor(bnm, &ti);
+        if (ti.shape.size() == 1 && ti.shape[0] == (int64_t)n_exp && is_scalar_f32_dtype(ti.dtype)) {
+            if (has_r) {
+                double s_mean = 0.0;
+                for (int e = 0; e < n_exp; ++e) s_mean += scores[e];
+                s_mean = std::max(s_mean / std::max(n_exp, 1), 1e-6);
+                for (int e = 0; e < n_exp; ++e) {
+                    double bval = (double)read_scalar_f32(p, ti.dtype, (size_t)e);
+                    scores[e] = scores[e] / s_mean + 0.5 * bval;
+                }
+            } else {
+                for (int e = 0; e < n_exp; ++e) scores[e] = (double)read_scalar_f32(p, ti.dtype, (size_t)e);
+                has_r = true;
             }
+            break;
         }
+    }
+
+    if (!has_r) {
+        compute_moe_weight_energy_fallback(cache, d, scores);
     }
     if (used_router) *used_router = has_r;
 
