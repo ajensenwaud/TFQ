@@ -423,7 +423,8 @@ static inline ConversionPlan build_plan(const SafetensorsDir& st, const GenericO
 
         // Classify role.
         Role role = Role::OTHER_LINEAR;
-        bool is_vis = contains(name, "visual.") || contains(name, "vision_tower.") || contains(name, "vision_model.") || contains(name, "multi_modal_projector.");
+        bool is_vis = contains(name, "visual.") || contains(name, "vision_tower.") || contains(name, "vision_model.") || contains(name, "multi_modal_projector.") ||
+                      name.rfind("linear_proj.", 0) == 0;  // Ling's top-level vision projector
         if (contains(name, "embed_tokens") || contains(name, "word_embeddings") || contains(name, "wte.")) {
             role = Role::EMBED;
         } else if (name == "lm_head.weight" || contains(name, ".lm_head.weight") || name == "output.weight") {
