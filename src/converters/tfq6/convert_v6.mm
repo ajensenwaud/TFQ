@@ -75,7 +75,7 @@ static void print_usage(FILE* fp) {
         "                    [--polish | --no-polish] [--polish-su | --no-polish-su]\n"
         "                    [--share-su-groups] [--a8]\n"
         "                    [--head-bits 0|1.5..6] [--max-shard-gib 3.4]\n"
-        "                    [--quantize-embed] [--quantize-vision] [--quantize-drafter]\n"
+        "                    [--quantize-embed] [--quantize-vision] [--quantize-drafter] [--skip-experts]\n"
         "                    [--max-tensors N] [--dry-run]\n");
 }
 
@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
             else if (a == "--quantize-embed") opt.quantize_embed = true;
             else if (a == "--quantize-vision") opt.quantize_vision = true;
             else if (a == "--quantize-drafter") opt.quantize_drafter = true;
+            else if (a == "--skip-experts") opt.skip_experts = true;
             else if (a == "--dry-run") opt.dry_run = true;
             else if (a == "-h" || a == "--help") { print_usage(stdout); return 0; }
             else {

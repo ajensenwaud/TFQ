@@ -222,6 +222,7 @@ struct GenericOptions {
     bool quantize_vision = false;
     bool quantize_drafter = false;
     bool quantize_embed = false;
+    bool skip_experts = false;   // leave routed/shared experts to the MoE converter, routers as residuals
     bool dry_run = false;
     uint64_t max_shard_bytes = (uint64_t)(3.4 * (double)(1ULL << 30));
 };
@@ -441,6 +442,15 @@ static inline ConversionPlan build_plan(const SafetensorsDir& st, const GenericO
                    contains(name, "up_proj") || contains(name, "down_proj") || contains(name, "fc1") || contains(name, "fc2")) {
             role = Role::MLP;
         }
+
+        // Experts belong to the MoE converter's moe_L*.tffp6: neither quantized nor kept as residuals here.
+        // A MoE router stays a residual at its source precision.
+        if (opt.skip_experts && role == Role::EXPERT) {
+            consumed.insert(name);
+            if (!scales_name.empty()) consumed.insert(scales_name);
+            continue;
+        }
+        if (opt.skip_experts && name.size() > 16 && name.compare(name.size() - 16, 16, ".mlp.gate.weight") == 0) continue;
 
         // Skip tiny projections (routers, small gating heads, <128 in either dim).
         if (orig_R < 128u || orig_C < 128u) continue;
