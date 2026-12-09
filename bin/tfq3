@@ -30,7 +30,7 @@ Options:
   -o, --out DIR              Output directory (default: <model>-TFQ, or legacy <model>-TFQ3/TFQ4)
   --tier NAME                TFQ tier or grade: ultra|pro|balanced|compact|micro|nano|max|45|40|35|30|25|20|15|tfq-45
   --format FMT               Engine selector: tfq (Golden-Angle trellis, default for tfq) | tfq4 | tfq3
-  --family NAME              auto | generic | moe | qwen27 | flashnext | glm | inkling2 | ernie (default: auto)
+  --family NAME              auto | generic | moe | qwen27 | flashnext | glm | inkling2 | ernie | ling (default: auto)
   --profile PROFILE          Tier (ultra|pro|balanced|compact|micro) or legacy profile (4b|3.5b|3b|5b)
   --bits N                   Explicit density: 1.5|2|2.25|2.5|3|3.5|4|4.5|5 (or use --tier)
   --quality MODE             TFQ trellis search quality: exact | fast (default: exact)
@@ -55,6 +55,8 @@ Options:
   --fit auto|GB              Auto-size to local GPU memory budget (or explicit e.g. 512g)
   --residual MODE            Qwen3.8-27B residual precision: auto | bf16 | q8 (default: auto)
   --head-bits N              lm_head density: 0|1.5..5 (default: 0 for TFQ, 4 for legacy TFQ3)
+  --dense-bits N             Ling: density of the non-expert linears (default: 4)
+  --mla-bits N               Ling: density of the MLA layers' linears (default: 5)
   --ple-bits N               Qwen3.8-Flash-Next PLE bits: 3 | 4 (default: 3)
   --quantize-vision          Also quantize vision tower linears (generic converter)
   --quantize-drafter         Quantize standalone DFlash2 / DSpine drafter checkpoint
@@ -295,6 +297,8 @@ elif mt == "ernie5_5_moe":
     family = "ernie"
 elif mt == "ergo":
     family = "ergo"
+elif mt in ("bailing_moe_v3_vl", "bailing_hybrid"):
+    family = "ling"
 nl = tc.get("num_hidden_layers") or cfg.get("num_hidden_layers") or 0
 mtp = cfg.get("num_nextn_predict_layers") or 0
 if mt == "glm_moe_dsa":
@@ -429,6 +433,8 @@ run_convert() {
     local residual="auto"
     local head_bits="4"
     local head_bits_set=0
+    local dense_bits="4"
+    local mla_bits="5"
     local ple_bits="3"
     local quantize_vision=0
     local quantize_drafter=0
@@ -478,6 +484,8 @@ run_convert() {
             --fit) [ $# -ge 2 ] || die "--fit requires auto or GB (e.g. 512g)"; fit_mode="$2"; [ "$fit_mode" != "auto" ] && fit_mode="$(strip_gib_suffix "$fit_mode")"; shift 2 ;;
             --residual) [ $# -ge 2 ] || die "--residual requires auto|bf16|q8"; residual="$2"; shift 2 ;;
             --head-bits) [ $# -ge 2 ] || die "--head-bits requires 0|1.5..5"; head_bits="$2"; head_bits_set=1; shift 2 ;;
+            --dense-bits) [ $# -ge 2 ] || die "--dense-bits requires 1.5..6"; dense_bits="$2"; shift 2 ;;
+            --mla-bits) [ $# -ge 2 ] || die "--mla-bits requires 1.5..6"; mla_bits="$2"; shift 2 ;;
             --ple-bits) [ $# -ge 2 ] || die "--ple-bits requires 3|4"; ple_bits="$2"; shift 2 ;;
             --quantize-vision) quantize_vision=1; shift ;;
             --quantize-drafter) quantize_drafter=1; shift ;;
@@ -600,7 +608,9 @@ run_convert() {
     fi
 
     if [ "$family" = "auto" ]; then
-        if [ "$is_tfq5" -eq 1 ] && { [ "$detected_family" = "inkling2" ] || [ "$detected_family" = "glm" ] || [ "$detected_family" = "flashnext" ] || [ "$detected_family" = "ergo" ] || [ "$detected_family" = "ernie" ] || [ -n "$moe_mode" ]; }; then
+        if [ "$detected_family" = "ling" ]; then
+            family="ling"
+        elif [ "$is_tfq5" -eq 1 ] && { [ "$detected_family" = "inkling2" ] || [ "$detected_family" = "glm" ] || [ "$detected_family" = "flashnext" ] || [ "$detected_family" = "ergo" ] || [ "$detected_family" = "ernie" ] || [ -n "$moe_mode" ]; }; then
             family="moe"
         elif [ -n "$target_gib" ] || [ -n "$fit_mode" ] || [ -n "$bits_override" ] || [ "$is_tfq4" -eq 1 ] || [ "$is_tfq5" -eq 1 ] || [ "$quantize_vision" -eq 1 ] || [ "$quantize_drafter" -eq 1 ] || [ "$quantize_embed" -eq 1 ]; then
             family="generic"
@@ -766,6 +776,70 @@ run_convert() {
             run_cmd "$conv_bin" "${m_flags[@]}"
             echo "=== [2/2] Validating ${fmt_tag} MoE shards ==="
             run_cmd "$inspect_bin" "$out_dir"
+            ;;
+        ling)
+            # Ling (bailing_hybrid, and the bailing_moe_v3_vl vision wrapper): TFP6 throughout, the format
+            # TensorFold's CUDA engine reads. Experts, shared experts and the MTP layer's experts go to
+            # moe_L*.tffp6; the other linears to tfq6-*.tffp6; routers, norms, convs, embeddings and the vision
+            # tower stay residuals at source precision.
+            # heat43525 averages about 2.53 bpw; --bits or --tier asks for one rate instead.
+            local ling_mode="${moe_mode:-heat43525}"
+            [ -z "$moe_mode" ] && [ -n "$bits_override" ] && ling_mode="uniform"
+            local ling_head_bits="5"
+            [ "$head_bits_set" -eq 1 ] && ling_head_bits="$head_bits"
+            local moe_bin dense_bin
+            moe_bin="$(require_tool "$lib_dir" "tfq6-moe-convert${suffix}")"
+            dense_bin="$(require_tool "$lib_dir" "tfq6-convert${suffix}")"
+            # Experts encode with --quality fast by default: on Ling's layer 4, exact gained 0.25-0.33 dB SNR
+            # (about 0.05 bpw's worth) at 6.2x the time, about 55 h against 9 h for the 69 MoE layers on one GB10.
+            local m_flags=(--model "$src_dir" --out "$out_dir" --mode "$ling_mode" --shared-bits 5 --quality "${quality_mode:-fast}" --eq "${eq_mode:-signs}")
+            [ -n "$bits_override" ] && m_flags+=(--bits "$bits_override")
+            [ -n "$moe_layer_s" ] && m_flags+=(--layers "$moe_layer_s" "$moe_layer_e")
+            [ -n "$proj_bits" ] && m_flags+=(--proj-bits "$proj_bits")
+            [ "$down_boost" -eq 1 ] && m_flags+=(--down-boost)
+            [ "$mixed_rowblk" -eq 1 ] && m_flags+=(--mixed-rowblk)
+            [ -n "$rate_plan" ] && m_flags+=(--rate-plan "${rate_plan/#\~/$HOME}")
+            [ -n "$hessian_dir" ] && m_flags+=(--hessian-dir "${hessian_dir/#\~/$HOME}")
+            [ -n "$damp_frac" ] && m_flags+=(--damp "$damp_frac")
+            [ -n "$polish_flag" ] && m_flags+=("$polish_flag")
+            [ -n "$polish_su_flag" ] && m_flags+=("$polish_su_flag")
+            [ -n "$moe_threads" ] && m_flags+=(--threads "$moe_threads")
+            [ -n "$trace_file" ] && m_flags+=(--trace "$trace_file")
+            [ "$skip_existing" -eq 1 ] && m_flags+=(--skip-existing)
+            # The MLA layers (every eighth, and the MTP layer) and the head take their own rates; the rest --dense-bits.
+            local d_rates="${out_dir}/ling_dense_rates.json"
+            local d_flags=(--model "$src_dir" --out "$out_dir" --bits "$dense_bits" --head-bits "$ling_head_bits" --rate-plan "$d_rates" --skip-experts --quality "${quality_mode:-exact}")
+            [ -n "$hessian_dir" ] && d_flags+=(--hessian-dir "${hessian_dir/#\~/$HOME}")
+            [ "$quantize_vision" -eq 1 ] && d_flags+=(--quantize-vision)
+            [ -n "$max_shard_gib" ] && d_flags+=(--max-shard-gib "$max_shard_gib")
+            echo "  format:   TFP6 (experts ${ling_mode}${bits_override:+ ${bits_override} bpw}, shared 5, dense ${dense_bits}, MLA ${mla_bits}, head ${ling_head_bits})"
+            echo ""
+            mkdir -p "$out_dir"
+            python3 - "$src_dir" "$d_rates" "$mla_bits" "$ling_head_bits" <<'PY' || die "could not write ${d_rates}"
+import json, os, re, sys
+src, out, mla, head = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+names = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
+mla_layers = {m.group(1) for n in names for m in [re.search(r"layers\.(\d+)\.attention\.kv_a_proj_with_mqa\.weight$", n)] if m}
+rates = {}
+for n in names:
+    m = re.search(r"layers\.(\d+)\.attention\.(?:dense|[a-z_]*proj[a-z_]*)\.weight$", n)
+    if m and m.group(1) in mla_layers:
+        rates[n] = {"rate_x2": int(mla * 2)}
+if head > 0 and "lm_head.weight" in names:
+    rates["lm_head.weight"] = {"rate_x2": int(head * 2)}
+json.dump({"tensors": rates}, open(out, "w"), indent=1)
+print(f"  rates:    {len(mla_layers)} MLA layers at {mla:g}, head at {head:g} -> {out}")
+PY
+            if [ "$DRY_RUN" -eq 1 ] && [ -d "$src_dir" ]; then
+                "$dense_bin" "${d_flags[@]}" --dry-run
+            else
+                echo "=== [1/3] Quantizing experts (moe_L*.tffp6) ==="
+                run_cmd "$moe_bin" "${m_flags[@]}"
+                echo "=== [2/3] Quantizing the other linears and packaging residuals ==="
+                run_cmd "$dense_bin" "${d_flags[@]}"
+                echo "=== [3/3] Validating TFP6 checkpoint ==="
+                run_cmd "$inspect_bin" "$out_dir"
+            fi
             ;;
         qwen27)
             case "$profile" in 4b|3.5b|3b) ;; *) die "invalid --profile '${profile}' (expected 4b, 3.5b, or 3b)" ;; esac
