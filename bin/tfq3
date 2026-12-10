@@ -57,6 +57,7 @@ Options:
   --head-bits N              lm_head density: 0|1.5..5 (default: 0 for TFQ, 4 for legacy TFQ3)
   --dense-bits N             Ling: density of the non-expert linears (default: 4)
   --mla-bits N               Ling: density of the MLA layers' linears (default: 5)
+  --no-a8                    Ling: leave out the A8 flag (int8 activations), which TensorFold's prompt kernels need
   --ple-bits N               Qwen3.8-Flash-Next PLE bits: 3 | 4 (default: 3)
   --quantize-vision          Also quantize vision tower linears (generic converter)
   --quantize-drafter         Quantize standalone DFlash2 / DSpine drafter checkpoint
@@ -435,6 +436,7 @@ run_convert() {
     local head_bits_set=0
     local dense_bits="4"
     local mla_bits="5"
+    local ling_a8=1
     local ple_bits="3"
     local quantize_vision=0
     local quantize_drafter=0
@@ -486,6 +488,7 @@ run_convert() {
             --head-bits) [ $# -ge 2 ] || die "--head-bits requires 0|1.5..5"; head_bits="$2"; head_bits_set=1; shift 2 ;;
             --dense-bits) [ $# -ge 2 ] || die "--dense-bits requires 1.5..6"; dense_bits="$2"; shift 2 ;;
             --mla-bits) [ $# -ge 2 ] || die "--mla-bits requires 1.5..6"; mla_bits="$2"; shift 2 ;;
+            --no-a8) ling_a8=0; shift ;;
             --ple-bits) [ $# -ge 2 ] || die "--ple-bits requires 3|4"; ple_bits="$2"; shift 2 ;;
             --quantize-vision) quantize_vision=1; shift ;;
             --quantize-drafter) quantize_drafter=1; shift ;;
@@ -806,12 +809,14 @@ run_convert() {
             [ -n "$moe_threads" ] && m_flags+=(--threads "$moe_threads")
             [ -n "$trace_file" ] && m_flags+=(--trace "$trace_file")
             [ "$skip_existing" -eq 1 ] && m_flags+=(--skip-existing)
+            [ "$ling_a8" -eq 1 ] && m_flags+=(--a8)
             # The MLA layers (every eighth, and the MTP layer) and the head take their own rates; the rest --dense-bits.
             local d_rates="${out_dir}/ling_dense_rates.json"
             local d_flags=(--model "$src_dir" --out "$out_dir" --bits "$dense_bits" --head-bits "$ling_head_bits" --rate-plan "$d_rates" --skip-experts --quality "${quality_mode:-exact}")
             [ -n "$hessian_dir" ] && d_flags+=(--hessian-dir "${hessian_dir/#\~/$HOME}")
             [ "$quantize_vision" -eq 1 ] && d_flags+=(--quantize-vision)
             [ -n "$max_shard_gib" ] && d_flags+=(--max-shard-gib "$max_shard_gib")
+            [ "$ling_a8" -eq 1 ] && d_flags+=(--a8)
             echo "  format:   TFP6 (experts ${ling_mode}${bits_override:+ ${bits_override} bpw}, shared 5, dense ${dense_bits}, MLA ${mla_bits}, head ${ling_head_bits})"
             echo ""
             mkdir -p "$out_dir"
